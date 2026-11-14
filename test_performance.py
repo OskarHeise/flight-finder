@@ -77,6 +77,9 @@ class PerformanceTests(unittest.TestCase):
   x=test_engine.EngineTests().offer('VCE','BCN',self.p['start'],50);x.update(kind='roundtrip',return_date=self.p['start'])
   j['offers']=[x];j['done']=1;app.save(j)
   self.assertEqual(app.get(i,direct=True)['total_results'],0)
+ def test_resume_after_final_inflight_request_marks_complete(self):
+  i=app.create(self.p)['id'];j=app.load(i);j['status']='cancelled';j['done']=len(j['tasks']);app.save(j)
+  self.assertEqual(app.action(i,'resume')['status'],'complete')
  def test_planning_bound_is_explicit(self):
   self.p.update(origins=['VCE']*1,destinations=['BCN','MAD','CDG','LHR'],end=(app.dt.date.fromisoformat(self.p['start'])+app.dt.timedelta(days=365)).isoformat(),min=1,max=90)
   with self.assertRaisesRegex(ValueError,'troppo ampia'):app.plan(self.p)

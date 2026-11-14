@@ -26,7 +26,7 @@ Mappa: tile OpenStreetMap online con attribuzione; evitare uso massivo. Libreria
 ## Installazione e verifiche
 Ambiente già installato in `.venv`. Su un altro PC: `py -3.12 -m venv .venv`, poi `.venv\Scripts\python.exe -m pip install -r requirements.txt`.
 Test: `.venv\Scripts\python.exe -m unittest -v test_engine test_performance`; `node --check static/app.js`; `node tests/ui.test.cjs`. Benchmark locale: `.venv\Scripts\python.exe scripts/benchmark.py`.
-La versione iniziale era stata verificata con una ricerca reale VCE–BCN 14–18 dicembre 2026. Per questo aggiornamento: 20 test Python su motore, cache, concorrenza, pausa/ripresa e risultati; 4 test JavaScript dei controlli e del rendering. Una richiesta live VCE–BCN del 15 dicembre 2026 ha restituito 7 offerte in 0,89 secondi senza cache (misura singola, non confronto prima/dopo). La verifica visiva nel browser non è stata completata: browser integrato non disponibile e avvio Playwright bloccato da Windows (accesso negato alle pipe).
+La versione iniziale era stata verificata con una ricerca reale VCE–BCN 14–18 dicembre 2026. Per questo aggiornamento: 21 test Python su motore, cache, concorrenza, pausa/ripresa e risultati; 4 test JavaScript dei controlli e del rendering. Una richiesta live VCE–BCN del 15 dicembre 2026 ha restituito 7 offerte in 0,89 secondi senza cache (misura singola, non confronto prima/dopo). La verifica visiva nel browser non è stata completata: browser integrato non disponibile e avvio Playwright bloccato da Windows (accesso negato alle pipe).
 
 ## Miglioramenti delle prestazioni
 - Ricerca concorrente con limite globale agli avvii e deduplicazione delle richieste simultanee; stato persistente per gli indici completati, anche fuori ordine.

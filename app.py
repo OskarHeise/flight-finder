@@ -212,7 +212,9 @@ def action(i:str,action:str):
   try:j=load(i)
   except ValueError as e:raise HTTPException(404,str(e))
   if action not in ('cancel','resume'):raise HTTPException(404,'Azione inesistente')
-  if j['status']!='complete':j['status']='cancelled' if action=='cancel' else 'running';j['error']=None;save(j)
+  if j['status']!='complete':
+   j['status']='cancelled' if action=='cancel' else 'complete' if j['done']==len(j['tasks']) else 'running'
+   j['error']=None;save(j)
  return public(j)
 @app.get('/api/airports')
 def airports():
