@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from primp import Client
 from fast_flights import FlightQuery, create_query
-from fast_flights.parser import parse
+from flight_source import parse_flights as parse, SourceResponseError
 ROOT=Path(__file__).parent; DB=ROOT/'searches.sqlite3'; write_lock=threading.RLock(); network=threading.Lock(); last_call=0
 WORKERS=3
 REQUEST_INTERVAL=1.0
@@ -57,13 +57,16 @@ def plan(p):
  # Prioritize complete itineraries near the start of the selected window.
  tasks=singles|rt
  return p,sorted(tasks,key=lambda t:(t[2],bool(t[3]),t[0] not in p['origins'],t[0],t[1],t[3]))
+def cache_key(t):
+ return json.dumps(['flight-groups-v2',*t])
+
 def query(t):
  # A striped lock coalesces identical in-flight queries across jobs.
  with query_locks[hash(tuple(t)) % len(query_locks)]:return fetch_query(t)
 
 def fetch_query(t):
  global last_call
- key=json.dumps(t)
+ key=cache_key(t)
  with db() as c:r=c.execute('SELECT stamp,data FROM cache WHERE key=?',(key,)).fetchone()
  if r and time.time()-r[0]<CACHE_TTL:return json.loads(r[1]),True
  with network:
@@ -78,6 +81,7 @@ def fetch_query(t):
   if res.status_code!=200:raise RuntimeError('Fonte non disponibile: HTTP '+str(res.status_code))
   html=res.text
   try:flights=parse(html)
+  except SourceResponseError:raise
   except Exception as e:raise RuntimeError('Risposta Google non leggibile (consenso, blocco o formato cambiato). Nessun prezzo dedotto.') from e
   stamp=dt.datetime.now(dt.timezone.utc).isoformat();offers=[]
   for f in flights:
@@ -192,7 +196,7 @@ def estimate(p:dict):
  try:
   p,ts=plan(p)
   with db() as c:keys={r[0] for r in c.execute('SELECT key FROM cache WHERE stamp>?',(time.time()-CACHE_TTL,))}
-  cached=sum(json.dumps(t) in keys for t in ts)
+  cached=sum(cache_key(t) in keys for t in ts)
   return dict(tasks=len(ts),cached=cached,network_tasks=len(ts)-cached,minimum_seconds=round(max(0,len(ts)-cached-1)*REQUEST_INTERVAL),workers=WORKERS)
  except Exception as e:raise HTTPException(400,str(e))
 @app.post('/api/searches')

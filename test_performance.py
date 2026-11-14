@@ -1,4 +1,4 @@
-﻿import concurrent.futures, json, threading, time, unittest
+import concurrent.futures, json, threading, time, unittest
 from pathlib import Path
 from unittest.mock import patch
 import app
@@ -15,7 +15,7 @@ class PerformanceTests(unittest.TestCase):
   for suffix in ('','-wal','-shm'):Path(str(test_db)+suffix).unlink(missing_ok=True)
  def test_estimate_includes_warm_cache(self):
   _,tasks=app.plan(self.p)
-  with app.db() as c:c.execute('INSERT INTO cache VALUES (?,?,?)',(json.dumps(tasks[0]),time.time(),'[]'))
+  with app.db() as c:c.execute('INSERT INTO cache VALUES (?,?,?)',(app.cache_key(tasks[0]),time.time(),'[]'))
   e=app.estimate(self.p);self.assertEqual(e['cached'],1);self.assertEqual(e['network_tasks'],len(tasks)-1)
  def test_repeated_poll_combines_once(self):
   j=app.create(self.p)
@@ -54,7 +54,7 @@ class PerformanceTests(unittest.TestCase):
   calls=0
   def fake(task):
    nonlocal calls
-   key=json.dumps(task)
+   key=app.cache_key(task)
    with app.db() as c:r=c.execute('SELECT data FROM cache WHERE key=?',(key,)).fetchone()
    if r:return [],True
    calls+=1;time.sleep(.08)
@@ -70,7 +70,7 @@ class PerformanceTests(unittest.TestCase):
   app.action(i,'resume');self.assertEqual(app.load(i)['status'],'running')
  def test_expired_cache_excluded_from_estimate(self):
   _,tasks=app.plan(self.p)
-  with app.db() as c:c.execute('INSERT INTO cache VALUES (?,?,?)',(json.dumps(tasks[0]),time.time()-app.CACHE_TTL-1,'[]'))
+  with app.db() as c:c.execute('INSERT INTO cache VALUES (?,?,?)',(app.cache_key(tasks[0]),time.time()-app.CACHE_TTL-1,'[]'))
   self.assertEqual(app.estimate(self.p)['cached'],0)
  def test_direct_filter_excludes_unverified_return(self):
   i=app.create(self.p)['id'];j=app.load(i)
