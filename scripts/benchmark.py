@@ -260,7 +260,8 @@ def benchmark_end_to_end() -> None:
                 t0 = time.perf_counter()
                 first_http = json.loads(opener.open(page_url, timeout=5).read())
                 first_http_ms = (time.perf_counter() - t0) * 1000.0
-                assert first_http['total_results'] == 60000 and len(first_http['results']) == 30
+                assert first_http['total_results'] == 60000
+                assert len(first_http['results']) == first_http['page_size'] == app.DEFAULT_PAGE_SIZE
 
                 http_warm_ms = []
                 for _ in range(30):

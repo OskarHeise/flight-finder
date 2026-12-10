@@ -197,6 +197,45 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(cre_err.exception.status_code, 400)
         self.assertEqual(est_err.exception.detail, cre_err.exception.detail)
 
+    def test_budget_is_validated_when_estimating_or_creating(self):
+        for value in (False, 0, -1, 'NaN', 'Infinity', '42.001', []):
+            with self.subTest(value=value):
+                for endpoint in (app.estimate, app.create):
+                    with self.assertRaises(HTTPException) as error:
+                        endpoint(dict(self.p, max_price=value))
+                    self.assertEqual(error.exception.status_code, 400)
+                    self.assertIn('budget', error.exception.detail)
+
+    def test_budget_filters_total_price_before_pagination(self):
+        p = dict(self.p, max_price='75.50')
+        sid = app.create(p)['id']
+        record = app.load(sid)
+        out = self.offer('VCE', 'BCN', '2026-06-14', 30)
+        inbound = self.offer('BCN', 'VCE', '2026-06-18', 45.50)
+        quotes = [
+            self.offer('VCE', 'BCN', '2026-06-14', price, dep_time=(hour, 0),
+                       kind='roundtrip', return_date='2026-06-18')
+            for hour, price in enumerate((55, 60, 63, 70, 72, 81), start=6)
+        ]
+        record['offers'] = [out, inbound, *quotes]
+        app.save(record)
+
+        first = app.get(sid, page=1)
+        second = app.get(sid, page=2)
+        self.assertEqual(first['parameters']['max_price'], 75.50)
+        self.assertEqual(first['total_results'], 6)
+        self.assertEqual(first['best_price'], 55)
+        self.assertEqual([offer['price'] for offer in first['results']], [55, 60, 63, 70, 72])
+        self.assertEqual([(offer['kind'], offer['price']) for offer in second['results']], [('split', 75.50)])
+        self.assertEqual(app.get(sid, direct=True)['total_results'], 1)
+
+        record['parameters']['max_price'] = 40
+        app.save(record)
+        empty = app.get(sid)
+        self.assertEqual(empty['total_results'], 0)
+        self.assertEqual(empty['results'], [])
+        self.assertIsNone(empty['best_price'])
+
     # --- Itinerary Combining, Deduplication & Distinct Kinds ---
 
     def test_split_sum_and_order(self):

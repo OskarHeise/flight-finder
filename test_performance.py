@@ -662,14 +662,14 @@ class PerformanceTests(unittest.TestCase):
 
         self.assertEqual(page1['total_results'], 60000)
         self.assertEqual(page1['best_price'], ref[0]['price'])
-        self.assertEqual(len(page1['results']), 30)
-        self.assertEqual(len(page2['results']), 30)
-        # Strict materialization cap: at most 30 complete results materialized per page!
-        self.assertLessEqual(materialized_counts[0], 30)
-        self.assertLessEqual(materialized_counts[1], 30)
+        self.assertEqual(page1['page_size'], 5)
+        self.assertEqual(len(page1['results']), 5)
+        self.assertEqual(len(page2['results']), 5)
+        self.assertLessEqual(materialized_counts[0], 5)
+        self.assertLessEqual(materialized_counts[1], 5)
 
         # Verify exact match of page 1 & page 2 order and prices (including price ties!) against reference
-        for idx in range(30):
+        for idx in range(5):
             self.assertEqual(page1['results'][idx]['price'], ref[idx]['price'])
             self.assertEqual(page1['results'][idx]['date'], ref[idx]['date'])
             self.assertEqual(page1['results'][idx]['return_date'], ref[idx]['return_date'])
@@ -681,10 +681,10 @@ class PerformanceTests(unittest.TestCase):
                 app.offer_flight_key(page1['results'][idx]['parts'][1]),
                 app.offer_flight_key(ref[idx]['parts'][1]),
             )
-            self.assertEqual(page2['results'][idx]['price'], ref[30 + idx]['price'])
+            self.assertEqual(page2['results'][idx]['price'], ref[5 + idx]['price'])
             self.assertEqual(
                 app.offer_flight_key(page2['results'][idx]['parts'][0]),
-                app.offer_flight_key(ref[30 + idx]['parts'][0]),
+                app.offer_flight_key(ref[5 + idx]['parts'][0]),
             )
 
         # Measure 30 reads of an already-consulted page: p95 must be well within 100 ms.

@@ -1,6 +1,6 @@
 ﻿# Flight Finder
 
-Web app personale gratuita: aeroporti multipli o selezionati con cerchi sulla mappa, date esatte o intervalli, durata del soggiorno, confronto tra quotazioni A/R e biglietti singoli separati. Python 3.12; FastAPI; fast-flights 3.1.0; Leaflet 1.9.4; SQLite.
+Web app personale gratuita per confrontare voli con aeroporti multipli, date flessibili e un budget massimo opzionale. Supporta quotazioni A/R e combinazioni di biglietti singoli separati. Usa Python 3.12, FastAPI, fast-flights 3.1.0, Leaflet 1.9.4 e SQLite.
 
 ## Installazione e avvio da checkout pulito
 Il progetto utilizza Python 3.12 in un ambiente virtuale locale `.venv`. Se `.venv` manca, `start.ps1` termina con codice `1` e stampa i comandi di installazione.
@@ -24,7 +24,11 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 Aprire http://localhost:8010. Sul telefono usare `http://IP-DEL-PC:8010` nella stessa rete domestica, con PC acceso. Il server ascolta sulla rete locale senza autenticazione: non esporlo direttamente a Internet.
 
 ## Come cercare
-Inserire codici IATA separati da virgole oppure cercare un aeroporto per città/nome. La selezione sulla mappa usa il gruppo Partenza o Destinazione: clic per creare un cerchio, trascinamento del centro e cursore per il raggio; i due gruppi mantengono cerchi distinti. I codici restano modificabili per escludere aeroporti. Il catalogo locale `airports.json` (OurAirports) contiene aeroporti con servizio di linea dichiarato; `airport_timezones.json` mappa localmente i fusi IANA per tutti gli aeroporti del catalogo (8.199 codici IATA) senza dipendenze di rete.
+Nei campi di partenza e destinazione, digitare una città, il nome di un aeroporto o il suo codice IATA e scegliere un suggerimento. Per aggiungere più aeroporti, separare i termini con una virgola. Si possono inserire direttamente anche i codici IATA.
+
+Sulla mappa, scegliere il gruppo Partenza o Destinazione. Con **Cerchio**, toccare la mappa per posizionare il centro e usare il cursore per regolare il raggio. Con **Poligono**, posizionare almeno tre vertici e scegliere **Chiudi area**. Gli aeroporti contenuti nella forma compilano il campo del gruppo selezionato. Ogni gruppo mantiene la propria area e i codici restano modificabili. Il catalogo locale OurAirports contiene aeroporti con servizio di linea dichiarato. I fusi orari IANA sono in `airport_timezones.json`.
+
+Il **Budget massimo** è facoltativo e si applica al prezzo totale in euro, compresa la somma dei biglietti separati. Le offerte entro il limite sono ordinate per prezzo e mostrate in pagine da cinque.
 
 Date uguali = partenza fissa. Un intervallo cerca ogni data inclusa; per A/R ogni durata tra minimo e massimo viene inclusa (la durata del soggiorno è validata solo per A/R, non per sola andata). Default 7 giorni, con scorciatoie per 7/30/90 giorni, 3–7 notti, adulto singolo economy EUR. Il ritorno può cadere dopo l'ultimo giorno dell'intervallo di partenza. Il pianificatore genera direttamente rotte e date distinte e si arresta esplicitamente alla 30.001ª chiave unica (limite massimo 30.000 richieste uniche; ad esempio 2 origini × 2 destinazioni × 90 date × 1–20 notti con entrambe le opzioni flessibili produce 7.996 richieste uniche e viene accettato). Nessun risultato viene tagliato silenziosamente.
 
@@ -39,7 +43,7 @@ Fonte non ufficiale Google Flights tramite `fast-flights`, senza abbonamenti e s
 
 Bagagli, extra e condizioni non specificati sono da verificare. Niente pagamenti o prenotazioni nell'app. Non vengono costruite coincidenze autonome su biglietti separati. I link aprono la ricerca Google corrispondente: occorre selezionare e riconfermare l'offerta.
 
-Mappa: tile OpenStreetMap online con attribuzione; evitare uso massivo. Libreria Leaflet servita localmente; dataset OurAirports salvato localmente.
+La mappa vettoriale usa confini, fiumi e città di [Natural Earth](https://www.naturalearthdata.com/), in pubblico dominio. La cartografia, Leaflet e il catalogo OurAirports sono serviti localmente. Bricolage Grotesque e DM Sans sono distribuiti con le licenze incluse in `static/fonts/`.
 
 ## Architettura e prestazioni
 - **SQLite normalizzato e migrazione transazionale versionata** (`PRAGMA user_version = 1`): tabelle separate `searches` (metadati, revisione), `search_tasks` (coda indicizzata per stato/indice), `search_offers` (offerte indicizzate per ricerca/rotta/data con chiavi canoniche separate dai segmenti JSON) e `cache`. Migrazione atomica da database legacy (`jobs`), preservando ID, parametri, cache, offerte e indici completati anche fuori ordine o senza elenco `completed` esplicito.
@@ -59,10 +63,10 @@ node tests/ui.test.cjs
 ```
 
 Risultati locali su fonte simulata (non sono una promessa sui tempi della fonte live Google Flights; una ricerca fredda di default da 106 query mantiene il minimo globale di ~105 s prima dell'ultimo avvio per via dell'intervallo di 1 s tra richieste di rete):
-- Suite Python: **67 test** (`test_engine`, `test_performance`, `test_source`) con data di riferimento controllata.
-- Suite JavaScript: `node --check static/app.js` + **11 test UI** (`tests/ui.test.cjs`).
-- Fixture 60.000 combinazioni (1.480 offerte): prima pagina in **~136 ms** in-process (**~86 ms** HTTP locale), picco memoria **10,77 MiB**, **≤ 30** risultati completi materializzati per pagina. Su 30 letture della stessa pagina con l'indice in cache, **p95 ~4,4 ms** in-process / **p95 ~12,3 ms** HTTP locale (obiettivo ≤ 100 ms).
-- Creazione: default (106 task) **~18 ms**, flessibile 90 giorni (7.996 task) **~55 ms**. Cronologia di 20 ricerche (30 letture): **p95 ~4,3 ms**. Completamento simulato di 17 task: **~268 ms**.
+- Suite Python: **69 test** (`test_engine`, `test_performance`, `test_source`) con data di riferimento controllata.
+- Suite JavaScript: **12 test** in `tests/ui.test.cjs`.
+- Fixture di 60.000 combinazioni (1.480 offerte): prima pagina in **~88 ms** in-process (**~56 ms** HTTP locale), picco memoria **10,77 MiB** e fino a **5** risultati completi materializzati per pagina. Su 30 letture della stessa pagina con l’indice in cache, p95 di **~2,8 ms** in-process e **~24 ms** via HTTP locale.
+- Creazione con 106 richieste di default in **~11 ms** e con 7.996 richieste su 90 giorni in **~52 ms**. Cronologia di 20 ricerche (30 letture) con p95 di **~2,8 ms**. Completamento simulato di 17 richieste in **~265 ms**.
 
 ## Risposte senza offerte e compatibilità Google Flights
 Il parser (`flight_source.py`) decodifica direttamente i record dal payload `script.ds:1` di Google Flights: legge entrambi i gruppi (voli consigliati e altri voli), elimina i duplicati, ignora le singole righe senza prezzo (`Price unavailable`) senza bloccare le offerte valide della stessa risposta e gestisce l'assenza di campi opzionali (metadati compagnie/alleanze, emissioni CO2, tipo aeromobile). Riconosce inoltre le risposte valide senza offerte sia con suggerimenti per aeroporti vicini sia nelle varianti prive di suggerimenti (inclusi widget/flag opzionali come collegamenti ferroviari), completando la singola richiesta con zero offerte. Consenso, HTTP 403/429, errori espliciti di Google (`errorHasStatus: true`) e formati sconosciuti continuano a sospendere la ricerca con log diagnostico lato server.

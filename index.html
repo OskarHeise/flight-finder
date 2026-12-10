@@ -1,1 +1,184 @@
-<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Flight Finder — Parti dal prezzo</title><link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23086d66'/><text x='16' y='23' font-size='20' text-anchor='middle' fill='white'>↗</text></svg>"><link rel="stylesheet" href="/static/leaflet.css"><link rel="stylesheet" href="/static/style.css"></head><body><header><a class="brand" href="/">↗ <b>flightfinder</b><span>LOCAL</span></a><span class="source">● Google Flights · nessuna API a pagamento</span></header><main><div class="hero"><div><p class="eyebrow">MENO VINCOLI, PIÙ POSSIBILITÀ</p><h1>La prossima partenza?<br><em>Al prezzo più leggero.</em></h1><p>Allarga gli aeroporti. Sposta le date. Trova la combinazione che conviene.</p></div><div class="hero-note"><span class="live-dot"></span> IL TUO PROSSIMO VIAGGIO<br><strong>Più possibilità.<br>Meno spese.</strong><small>1 adulto · Economy · EUR</small></div></div><div class="benefits"><span>↗ Aeroporti multipli</span><span>↔ Date flessibili</span><span>◇ Confronto biglietti separati</span><span>● Risultati in tempo reale</span></div><div class="workspace"><section class="search-panel"><div class="section-title"><h2>Disegna il tuo viaggio</h2><span>01</span></div><div class="tabs"><button id="round" class="active">Andata e ritorno</button><button id="one">Solo andata</button></div><div class="fields route-fields"><button id="swap" class="swap" aria-label="Scambia partenza e destinazione" title="Scambia aeroporti">⇄</button><label>DA DOVE PARTI?<input id="origins" value="VCE, TSF" placeholder="VCE, TSF, BLQ"></label><label>DOVE VUOI ANDARE?<input id="destinations" value="BCN" placeholder="BCN, GRO"></label></div><label class="lookup-label">AGGIUNGI UN AEROPORTO<div class="lookup"><input id="lookup" list="airports" placeholder="Cerca città, nome o codice"><button id="add" class="secondary">Aggiungi</button></div></label><datalist id="airports"></datalist><div class="date-presets"><span>Esplora</span><button type="button" data-days="7">7 giorni</button><button type="button" data-days="30">30 giorni</button><button type="button" data-days="90">90 giorni</button></div><div class="fields"><label>PARTENZA DAL<input id="start" type="date"></label><label>AL<input id="end" type="date"></label></div><div id="stay" class="fields"><label>NOTTI MINIME<input id="min" type="number" min="1" max="90" value="3"></label><label>NOTTI MASSIME<input id="max" type="number" min="1" max="90" value="7"></label></div><details id="options"><summary>Più flessibilità sugli aeroporti</summary><label class="check"><input id="alternate" type="checkbox"> Rientra su un altro aeroporto di partenza</label><label class="check"><input id="openjaw" type="checkbox"> Riparti da un altro aeroporto di destinazione</label><small>Gli eventuali trasferimenti via terra sono a tuo carico e non inclusi.</small></details><div class="estimate"><span id="estimateText">Calcola l'ampiezza prima di partire.</span><button id="estimate" class="text-btn">Calcola</button></div><button id="search" class="primary">Trova i voli più economici <span>↗</span></button><small class="muted">Richieste in parallelo e cache di 30 minuti. Ferma e riprendi quando vuoi.</small></section><section class="map-panel"><div class="map-toolbar"><div><h2>Il mondo, nel tuo raggio.</h2><p>Clicca sulla mappa per includere gli aeroporti vicini.</p></div><select id="side" aria-label="Gruppo aeroporti"><option value="origins">Partenza</option><option value="destinations">Destinazione</option></select></div><div id="map"></div><div class="map-bottom"><label>Raggio <input id="radius" type="range" min="25" max="1500" step="25" value="150"><strong id="radiusText">150 km</strong></label><button id="clearCircle" class="text-btn">Rimuovi cerchio</button></div><p id="catalog" class="muted">Caricamento aeroporti…</p><small class="muted">Trascina il centro per spostare il cerchio. I codici selezionati si possono modificare manualmente. Dati OurAirports.</small></section></div><section class="results"><div class="results-head"><div><p class="eyebrow">LE POSSIBILITÀ, IN ORDINE DI PREZZO</p><h2>Le tue occasioni</h2></div><label class="check"><input id="direct" type="checkbox"> Solo diretti verificati</label></div><div class="metrics"><div><span>MIGLIOR PREZZO</span><strong id="bestPrice">—</strong></div><div><span>OFFERTE TROVATE</span><strong id="offerCount">0</strong></div><div><span>AVANZAMENTO</span><strong id="completion">0%</strong></div><div><span>TEMPO RESIDUO</span><strong id="eta">—</strong></div></div><div class="status-line"><span id="status" role="status" aria-live="polite">Imposta il viaggio e avvia la ricerca.</span><div><button id="cancel" class="text-btn" disabled>Ferma</button><button id="resume" class="text-btn" disabled>Riprendi</button></div></div><progress aria-label="Avanzamento ricerca" id="progress" max="1" value="0"></progress><p id="error" role="alert"></p><p id="coverage" class="notice" role="status"></p><div id="results"><div class="empty"><span>↗</span><h3>Il viaggio giusto si trova esplorando.</h3><p>Le offerte appariranno qui mentre la ricerca continua.</p></div></div><div class="pagination"><button id="prev" class="secondary" disabled>← Precedenti</button><span id="pageText"></span><button id="next" class="secondary" disabled>Successivi →</button></div><details><summary>Ricerche recenti</summary><div id="history"></div></details></section><footer>Prezzi osservati su Google Flights, da riconfermare prima dell'acquisto. Copertura non esaustiva · bagagli ed extra non specificati · cache 30 minuti.<br>Il filtro diretti esclude gli A/R con ritorno non ancora selezionato. Gli A/R “da” sono quotazioni con volo di andata proposto e ritorno da scegliere sulla fonte. I biglietti separati richiedono due acquisti.</footer></main><script src="/static/leaflet.js"></script><script src="/static/app.js"></script></body></html>
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d1119">
+  <title>Flight Finder — Trova il tuo prossimo volo</title>
+  <link rel="icon" type="image/png" href="/static/images/flight-finder-icon.png">
+  <link rel="stylesheet" href="/static/leaflet.css">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="/" aria-label="Flight Finder, pagina iniziale">
+        <span class="brand-mark" aria-hidden="true">↗</span>
+        Flight<span>Finder</span>
+      </a>
+      <nav aria-label="Navigazione principale">
+        <a href="#ricerca">Ricerca</a>
+        <a href="#mappa">Mappa</a>
+        <a href="#offerte">Risultati</a>
+      </nav>
+      <span class="source"><span aria-hidden="true"></span> Dati Google Flights</span>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="hero" aria-labelledby="page-title">
+      <h1 id="page-title">Trova il tuo <em>prossimo volo.</em></h1>
+      <p>Confronta aeroporti e date flessibili, nel tuo budget.</p>
+    </section>
+
+    <div class="workspace" id="ricerca">
+      <section class="panel search-panel" aria-labelledby="search-title">
+        <div class="search-head">
+          <h2 id="search-title">Imposta il viaggio</h2>
+          <span>1 adulto · Economy</span>
+        </div>
+        <div class="segmented journey-types" role="group" aria-label="Tipo di viaggio">
+          <button type="button" id="round" class="active" aria-pressed="true">Andata e ritorno</button>
+          <button type="button" id="one" aria-pressed="false">Solo andata</button>
+        </div>
+
+        <div class="route-fields">
+          <div class="route-field">
+            <span class="route-dot origin-dot" aria-hidden="true"></span>
+            <div class="route-control">
+              <label for="origins">Da dove parti?</label>
+              <input id="origins" value="VCE, TSF" placeholder="Città, aeroporto o codice"
+                     role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="originsSuggestions"
+                     aria-description="Separa più aeroporti con una virgola."
+                     autocomplete="off" spellcheck="false">
+              <ul id="originsSuggestions" class="airport-suggestions" role="listbox" aria-label="Aeroporti di partenza" hidden></ul>
+            </div>
+          </div>
+          <button type="button" id="swap" class="swap" aria-label="Scambia partenza e destinazione" title="Scambia aeroporti">⇅</button>
+          <div class="route-field">
+            <span class="route-dot destination-dot" aria-hidden="true"></span>
+            <div class="route-control">
+              <label for="destinations">Dove vuoi andare?</label>
+              <input id="destinations" value="BCN" placeholder="Città, aeroporto o codice"
+                     role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="destinationsSuggestions"
+                     aria-description="Separa più aeroporti con una virgola."
+                     autocomplete="off" spellcheck="false">
+              <ul id="destinationsSuggestions" class="airport-suggestions" role="listbox" aria-label="Aeroporti di destinazione" hidden></ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="date-presets">
+          <span>Finestra di partenza</span>
+          <div role="group" aria-label="Durata della finestra di partenza">
+            <button type="button" data-days="7" class="active" aria-pressed="true">7 g</button>
+            <button type="button" data-days="30" aria-pressed="false">30 g</button>
+            <button type="button" data-days="90" aria-pressed="false">90 g</button>
+          </div>
+        </div>
+        <div class="fields">
+          <label for="start">Dal<input id="start" type="date"></label>
+          <label for="end">Al<input id="end" type="date"></label>
+        </div>
+        <div id="stay" class="fields">
+          <label for="min">Notti minime<input id="min" type="number" min="1" max="90" value="3"></label>
+          <label for="max">Notti massime<input id="max" type="number" min="1" max="90" value="7"></label>
+        </div>
+        <label class="budget-label" for="budget">Budget massimo <span>Facoltativo</span></label>
+        <div class="budget-input">
+          <span aria-hidden="true">€</span>
+          <input id="budget" inputmode="decimal" placeholder="Qualsiasi prezzo" aria-label="Budget massimo in euro">
+        </div>
+
+        <details id="options">
+          <summary>Flessibilità sugli aeroporti</summary>
+          <label class="check"><input id="alternate" type="checkbox"> Rientra su un altro aeroporto di partenza</label>
+          <label class="check"><input id="openjaw" type="checkbox"> Riparti da un altro aeroporto di destinazione</label>
+          <small>Gli eventuali trasferimenti via terra sono a tuo carico e non inclusi.</small>
+        </details>
+
+        <div class="estimate">
+          <span id="estimateText">Stima l’ampiezza della ricerca</span>
+          <button id="estimate" type="button" class="text-btn">Calcola</button>
+        </div>
+        <p id="formError" class="error" role="alert"></p>
+        <button id="search" type="button" class="primary"><span id="searchLabel">Trova voli</span><span class="launch-arrow" aria-hidden="true">↗</span></button>
+      </section>
+
+      <section id="mappa" class="panel map-panel" aria-labelledby="map-title">
+        <div class="map-toolbar">
+          <h2 id="map-title">Esplora la mappa</h2>
+          <div class="map-tools">
+            <select id="side" aria-label="Gruppo di aeroporti da selezionare">
+              <option value="origins">Partenza</option>
+              <option value="destinations">Destinazione</option>
+            </select>
+            <div class="segmented shape-tools" role="group" aria-label="Forma dell’area">
+              <button type="button" id="circleTool" class="active" aria-pressed="true"><span class="circle-icon" aria-hidden="true"></span>Cerchio</button>
+              <button type="button" id="polygonTool" aria-pressed="false"><span class="polygon-icon" aria-hidden="true">⬡</span>Poligono</button>
+            </div>
+          </div>
+        </div>
+        <div class="map-frame">
+          <div id="map" aria-label="Mappa degli aeroporti" aria-describedby="mapHint"></div>
+          <div class="map-legend" aria-label="Legenda">
+            <span><i class="route-dot origin-dot" aria-hidden="true"></i> Partenza</span>
+            <span><i class="route-dot destination-dot" aria-hidden="true"></i> Destinazione</span>
+          </div>
+          <button id="fitAirports" class="fit-map" type="button" title="Inquadra gli aeroporti selezionati" aria-label="Inquadra gli aeroporti selezionati" disabled><span aria-hidden="true">⌖</span></button>
+          <div id="polygonActions" class="polygon-actions" hidden>
+            <button id="undoVertex" type="button" class="secondary" disabled>Annulla punto</button>
+            <button id="finishPolygon" type="button" class="primary" disabled>Chiudi area</button>
+          </div>
+        </div>
+        <div class="map-footer">
+          <div class="map-settings">
+            <label id="radiusControl">Raggio <input id="radius" type="range" min="25" max="1500" step="25" value="150"> <output id="radiusText" for="radius">150 km</output></label>
+            <button id="clearArea" type="button" class="text-btn" disabled>Rimuovi area</button>
+          </div>
+          <p id="mapHint">Tocca la mappa per posizionare il cerchio. Trascina il centro per spostarlo.</p>
+          <p id="catalog" role="status">Caricamento del catalogo aeroporti…</p>
+        </div>
+      </section>
+    </div>
+
+    <section id="offerte" class="panel results" aria-labelledby="results-title">
+      <div class="results-head">
+        <div>
+          <h2 id="results-title">Risultati</h2>
+          <p id="resultsFilter">In ordine di prezzo</p>
+        </div>
+        <label class="check"><input id="direct" type="checkbox"> Solo diretti verificati</label>
+      </div>
+      <div class="metrics">
+        <div><span>Miglior prezzo</span><strong id="bestPrice">—</strong></div>
+        <div><span>Offerte trovate</span><strong id="offerCount">0</strong></div>
+        <div><span>Avanzamento</span><strong id="completion">0%</strong></div>
+        <div><span>Tempo residuo</span><strong id="eta">—</strong></div>
+      </div>
+      <div class="status-line">
+        <span id="status" role="status" aria-live="polite">Imposta il viaggio e avvia la ricerca.</span>
+        <div><button id="cancel" class="text-btn" disabled>Ferma</button><button id="resume" class="text-btn" disabled>Riprendi</button></div>
+      </div>
+      <progress aria-label="Avanzamento ricerca" id="progress" max="1" value="0"></progress>
+      <p id="error" class="error" role="alert"></p>
+      <p id="coverage" class="notice" role="status"></p>
+      <div id="results"></div>
+      <div id="pagination" class="pagination" hidden>
+        <button id="prev" class="secondary" disabled>← Precedenti</button>
+        <span id="pageText" aria-live="polite"></span>
+        <button id="next" class="secondary" disabled>Successivi →</button>
+      </div>
+      <details class="history"><summary>Ricerche recenti</summary><div id="history"></div></details>
+    </section>
+    <footer>
+      Prezzi rilevati su Google Flights, da riconfermare prima dell’acquisto. I link aprono la ricerca sulla fonte.
+      Bagagli ed extra da verificare. I biglietti separati richiedono due acquisti.
+      Le quotazioni A/R con ritorno da scegliere sono escluse dal filtro dei voli diretti.
+    </footer>
+  </main>
+  <script src="/static/leaflet.js"></script>
+  <script src="/static/map.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

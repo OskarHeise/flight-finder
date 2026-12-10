@@ -8,10 +8,12 @@ import threading
 import time
 import urllib.request
 import uuid
+from bisect import bisect_right
 from collections import OrderedDict
 from contextlib import asynccontextmanager, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -34,7 +36,7 @@ WORKERS = 3
 REQUEST_INTERVAL = 1.0
 CACHE_TTL = 1800
 MAX_TASKS = 30000
-DEFAULT_PAGE_SIZE = 30
+DEFAULT_PAGE_SIZE = 5
 
 # This standalone app uses direct connections; the host session's disabled proxy is not an app setting.
 for _proxy_var in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):
@@ -283,10 +285,25 @@ def _parse_iso_date(value, label: str) -> dt.date:
         raise ValueError(label) from exc
 
 
+def _parse_max_price(value) -> float | None:
+    if value is None or value == '':
+        return None
+    message = 'Inserisci un budget massimo positivo in euro, con al massimo due decimali'
+    try:
+        price = Decimal(str(value))
+        if not price.is_finite() or price <= 0 or price != price.quantize(Decimal('0.01')):
+            raise ValueError(message)
+    except InvalidOperation as exc:
+        raise ValueError(message) from exc
+    return float(price)
+
+
 def plan(p: dict, today: dt.date | None = None):
     if not isinstance(p, dict):
         raise ValueError('Parametri di ricerca non validi')
     normalized = dict(p)
+    if 'max_price' in normalized:
+        normalized['max_price'] = _parse_max_price(normalized['max_price'])
     for field in ('origins', 'destinations'):
         raw = normalized.get(field)
         if not isinstance(raw, (list, tuple)):
@@ -1581,8 +1598,12 @@ def public(search_id: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE, direct
         conn.execute('BEGIN')
         meta = _read_meta(conn, search_id)
         snapshot = result_snapshot(conn, meta, direct)
+        total_results = snapshot.total_results
+        max_price = meta['parameters'].get('max_price')
+        if max_price is not None:
+            total_results = bisect_right(snapshot.entries, max_price, key=lambda entry: entry[0])
         start_idx = (page - 1) * limit
-        page_results = materialize_page(conn, snapshot.entries[start_idx : start_idx + limit])
+        page_results = materialize_page(conn, snapshot.entries[start_idx : min(start_idx + limit, total_results)])
 
     total_tasks = meta['total_tasks']
     done = meta['done']
@@ -1610,9 +1631,10 @@ def public(search_id: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE, direct
         'in_flight': in_flight,
         'total_tasks': total_tasks,
         'results': page_results,
-        'total_results': snapshot.total_results,
+        'total_results': total_results,
         'page': page,
-        'best_price': snapshot.best_price,
+        'page_size': limit,
+        'best_price': snapshot.best_price if total_results else None,
         'elapsed_seconds': round(elapsed),
         'eta_seconds': eta if meta['status'] == 'running' else 0,
         'partial_coverage': uncertain > 0,

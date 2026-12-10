@@ -5,6 +5,7 @@ const vm = require('node:vm');
 
 const html = fs.readFileSync('index.html', 'utf8');
 const appJs = fs.readFileSync('static/app.js', 'utf8');
+const mapJs = fs.readFileSync('static/map.js', 'utf8');
 
 function deferred() {
   let resolve, reject;
@@ -30,7 +31,8 @@ function setup(customFetch, initialStorage = {}) {
       dataset: {},
       children: [],
       classList: { toggle() {} },
-      append() {},
+      setAttribute() {},
+      removeAttribute() {},
       replaceChildren(...nodes) {
         this.children = nodes;
       },
@@ -139,6 +141,17 @@ test('30-day shortcut sets an inclusive departure window', () => {
   assert.equal((new Date(e.get('end').value) - new Date(e.get('start').value)) / 86400000, 29);
 });
 
+test('polygon selection includes its boundary and excludes points in a concave cutout', () => {
+  const context = vm.createContext({});
+  vm.runInContext(mapJs, context);
+  const points = [[0, 0], [6, 0], [6, 6], [3, 3], [0, 6]].map(([x, y]) => ({ x, y }));
+  assert(context.polygonContains(points, { x: 4, y: 2 }));
+  assert(context.polygonContains(points, { x: 4.5, y: 4.5 }));
+  assert(!context.polygonContains(points, { x: 3, y: 5 }));
+  assert(!context.polygonContains(points, { x: 7, y: 2 }));
+  assert.equal(context.nearestLongitude(-179, 179), 181);
+});
+
 test('search restores button and presents completed metrics', async () => {
   const { elements: e } = setup();
   await e.get('search').onclick();
@@ -161,7 +174,7 @@ test('provider text is escaped in flight cards', () => {
   assert(result.includes('49'));
 });
 
-test('search freezes form parameters before awaiting estimate (BCN stays BCN even if edited to MAD)', async () => {
+test('search freezes route and budget before awaiting the estimate', async () => {
   const estGate = deferred();
   let estimateBody = null;
   let createBody = null;
@@ -211,14 +224,18 @@ test('search freezes form parameters before awaiting estimate (BCN stays BCN eve
   });
 
   e.get('destinations').value = 'BCN';
+  e.get('budget').value = '150,50';
   const searchPromise = e.get('search').onclick();
   // Mutate the form while /api/estimate is in flight!
   e.get('destinations').value = 'MAD';
+  e.get('budget').value = '200';
   estGate.resolve();
   await searchPromise;
 
   assert.deepEqual(estimateBody.destinations, ['BCN']);
   assert.deepEqual(createBody.destinations, ['BCN']);
+  assert.equal(estimateBody.max_price, '150.50');
+  assert.equal(createBody.max_price, '150.50');
 });
 
 test('actions use actual server status and refresh history', async () => {
@@ -398,7 +415,7 @@ test('stale out-of-order async page responses are discarded', async () => {
             done: 1,
             total_tasks: 1,
             cached: 0,
-            total_results: 60,
+            total_results: 10,
             results: [],
             best_price: 20,
             revision: 1,
@@ -416,7 +433,7 @@ test('stale out-of-order async page responses are discarded', async () => {
           done: 1,
           total_tasks: 1,
           cached: 0,
-          total_results: 60,
+          total_results: 10,
           results: [],
           best_price: 20,
           revision: 1,
