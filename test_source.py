@@ -11,12 +11,25 @@ def html(data):return '<html><script class="ds:1">AF_initDataCallback({key: "ds:
 
 class SourceTests(unittest.TestCase):
  def setUp(self):
-  Path('.runtime').mkdir(exist_ok=True);self.old=app.DB;app.DB=Path('.runtime')/('source-'+app.uuid.uuid4().hex+'.sqlite3');app.result_snapshot.cache_clear()
+  Path('.runtime').mkdir(exist_ok=True);self.old=app.DB;app.DB=Path('.runtime')/('source-'+app.uuid.uuid4().hex+'.sqlite3');app.clear_result_cache()
  def tearDown(self):
-  file=app.DB;app.DB=self.old;app.result_snapshot.cache_clear()
+  file=app.DB;app.DB=self.old;app.clear_result_cache()
   for suffix in ('','-wal','-shm'):Path(str(file)+suffix).unlink(missing_ok=True)
  def test_no_result_suggestions_are_valid_empty_search(self):
   self.assertEqual(parse_flights(html(payload('no-results'))),[])
+ def test_no_results_without_nearby_suggestions_is_valid(self):
+  data=payload('no-results-without-suggestions')
+  self.assertEqual(parse_flights(html(data)),[])
+  data[1].append(list(reversed(data[1][0])))
+  self.assertEqual(parse_flights(html(data)),[])
+ def test_incomplete_or_changed_empty_envelope_is_rejected(self):
+  for index, value in [(1, []), (7, []), (17, []), (20, 0), (23, None)]:
+   data=payload('no-results-without-suggestions');data[index]=value
+   with self.subTest(index=index),self.assertRaises(SourceResponseError):
+    parse_flights(html(data))
+ def test_callback_error_is_not_an_empty_search(self):
+  text=html(payload('no-results')).replace('sideChannel: {}','errorHasStatus: true, sideChannel: {}')
+  with self.assertRaises(SourceResponseError):parse_flights(text)
  def test_top_and_other_flight_groups_both_included(self):
   flights=parse_flights(html(payload('flight-groups')))
   self.assertEqual(len(flights),2);self.assertEqual({x.price for x in flights},{338,189})
@@ -47,6 +60,21 @@ class SourceTests(unittest.TestCase):
    app.run_task(i,0,task)
    self.assertEqual(app.query(task),([],True));self.assertEqual(client.return_value.get.call_count,1)
   job=app.load(i);self.assertEqual(job['status'],'complete');self.assertEqual(job['done'],1);self.assertIsNone(job['error'])
+ def test_no_suggestions_does_not_block_the_following_route(self):
+  tasks=[('BGY','BGA','2027-01-10',''),('VCE','BCN','2026-11-14','')]
+  i=app.uuid.uuid4().hex
+  app.save(dict(id=i,tasks=tasks,parameters=dict(roundtrip=False),done=0,cached=0,completed=[],status='running',offers=[],error=None))
+  responses=[SimpleNamespace(status_code=200,text=html(payload(name))) for name in ('no-results-without-suggestions','flight-groups')]
+  with patch.object(app,'Client') as client,patch.object(app,'REQUEST_INTERVAL',0):
+   client.return_value.get.side_effect=responses
+   app.run_task(i,0,tasks[0])
+   first=app.load(i)
+   self.assertEqual((first['status'],first['done']),('running',1))
+   self.assertEqual(app.query(tasks[0]),([],True))
+   app.run_task(i,1,tasks[1])
+  last=app.load(i)
+  self.assertEqual((last['status'],last['done']),('complete',2))
+  self.assertEqual(len(last['offers']),2)
  def test_unreadable_response_not_cached(self):
   response=SimpleNamespace(status_code=200,text='<html>Consent required</html>')
   with patch.object(app,'Client') as client,patch.object(app,'REQUEST_INTERVAL',0):

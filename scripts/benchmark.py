@@ -1,52 +1,300 @@
-﻿"""Deterministic local benchmark: no requests to Google, no fabricated app prices."""
+﻿"""Deterministic local benchmark on a simulated source (no Google requests, no real DB writes)."""
 import datetime as dt
+import json
+import socket
+import statistics
 import sys
 import threading
 import time
+import tracemalloc
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+from unittest.mock import patch
+
+import uvicorn
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app
 import test_engine
 
-def requests(parallel):
- lock=threading.Lock();last=0
- def task(_):
-  nonlocal last
-  with lock:
-   time.sleep(max(0,.03-(time.perf_counter()-last)));last=time.perf_counter()
-  time.sleep(.1)
- start=time.perf_counter()
- if parallel:
-  with ThreadPoolExecutor(max_workers=3) as pool:list(pool.map(task,range(12)))
- else:
-  for i in range(12):
-   time.sleep(.09 if i else 0);time.sleep(.1)
- return time.perf_counter()-start
+REF_TODAY = dt.date(2026, 6, 1)
+
+
+def _percentile(sorted_values: list[float], pct: float) -> float:
+    if not sorted_values:
+        return 0.0
+    idx = max(0, min(len(sorted_values) - 1, int(round((pct / 100.0) * len(sorted_values))) - 1))
+    return sorted_values[idx]
+
+
+def benchmark_concurrency() -> tuple[float, float]:
+    lock = threading.Lock()
+    last = 0.0
+
+    def run(parallel: bool) -> float:
+        nonlocal last
+        last = 0.0
+
+        def task(_):
+            nonlocal last
+            with lock:
+                time.sleep(max(0.0, 0.03 - (time.perf_counter() - last)))
+                last = time.perf_counter()
+            time.sleep(0.1)
+
+        t0 = time.perf_counter()
+        if parallel:
+            with ThreadPoolExecutor(max_workers=app.WORKERS) as pool:
+                list(pool.map(task, range(12)))
+        else:
+            for i in range(12):
+                time.sleep(0.09 if i else 0.0)
+                time.sleep(0.1)
+        return time.perf_counter() - t0
+
+    return run(False), run(True)
+
+
+def benchmark_end_to_end() -> None:
+    Path('.runtime').mkdir(exist_ok=True)
+    bench_db = Path('.runtime') / f'benchmark-{app.uuid.uuid4().hex}.sqlite3'
+    old_db = app.DB
+    app.DB = bench_db
+    app.clear_result_cache()
+
+    try:
+        with patch.object(app, 'current_date', return_value=REF_TODAY):
+            # 1. Creation benchmark (default 7-day search & 7,996-task flexible search)
+            start = REF_TODAY + dt.timedelta(days=14)
+            default_p = {
+                'origins': ['VCE', 'TSF'],
+                'destinations': ['BCN'],
+                'start': start.isoformat(),
+                'end': (start + dt.timedelta(days=6)).isoformat(),
+                'min': 3,
+                'max': 7,
+                'roundtrip': True,
+                'alternate': False,
+                'openjaw': False,
+            }
+            t0 = time.perf_counter()
+            default_job = app.create(default_p)
+            create_default_ms = (time.perf_counter() - t0) * 1000.0
+
+            flex_p = {
+                'origins': ['VCE', 'TSF'],
+                'destinations': ['BCN', 'GRO'],
+                'start': start.isoformat(),
+                'end': (start + dt.timedelta(days=89)).isoformat(),
+                'min': 1,
+                'max': 20,
+                'roundtrip': True,
+                'alternate': True,
+                'openjaw': True,
+            }
+            t0 = time.perf_counter()
+            flex_job = app.create(flex_p)
+            create_flex_ms = (time.perf_counter() - t0) * 1000.0
+            app.action(flex_job['id'], 'cancel')
+
+            print(
+                f'Creation: default ({default_job["total_tasks"]} tasks)={create_default_ms:.2f} ms; '
+                f'flexible 90d ({flex_job["total_tasks"]} tasks)={create_flex_ms:.2f} ms'
+            )
+
+            # 2. Completion benchmark with simulated source through real worker + SQLite task updates
+            app.action(default_job['id'], 'cancel')
+            sim_p = {
+                'origins': ['VCE'],
+                'destinations': ['BCN'],
+                'start': start.isoformat(),
+                'end': (start + dt.timedelta(days=2)).isoformat(),
+                'min': 3,
+                'max': 5,
+                'roundtrip': True,
+                'alternate': False,
+                'openjaw': False,
+            }
+            sim_job = app.create(sim_p)
+
+            def simulated_query(task):
+                o, d, day, ret = task
+                time.sleep(0.005)
+                kind = 'roundtrip' if ret else 'oneway'
+                return [test_engine.make_offer(o, d, day, 45, kind=kind, return_date=ret)], False
+
+            stop = threading.Event()
+            t0 = time.perf_counter()
+            with patch.object(app, 'query', side_effect=simulated_query):
+                worker_thread = threading.Thread(target=app.worker, args=(stop,))
+                worker_thread.start()
+                try:
+                    deadline = time.monotonic() + 10
+                    while app.load_meta(sim_job['id'])['status'] == 'running' and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                finally:
+                    stop.set()
+                    app.wake_worker()
+                    worker_thread.join(5)
+            completion_ms = (time.perf_counter() - t0) * 1000.0
+            sim_done = app.load_meta(sim_job['id'])
+            print(
+                f'Completion (simulated source, {sim_done["total_tasks"]} tasks, status={sim_done["status"]}): '
+                f'{completion_ms:.2f} ms'
+            )
+
+            # 3. History benchmark with 20 completed searches
+            for idx in range(18):
+                sid = app.create(sim_p)['id']
+                doc = app.load(sid)
+                doc['offers'] = [test_engine.make_offer('VCE', 'BCN', start.isoformat(), 40 + idx)]
+                doc['done'] = len(doc['tasks'])
+                doc['status'] = 'complete'
+                app.save(doc)
+
+            hist_times_ms = []
+            for _ in range(30):
+                t0 = time.perf_counter()
+                rows = app.history()
+                hist_times_ms.append((time.perf_counter() - t0) * 1000.0)
+            hist_times_ms.sort()
+            print(
+                f'History (20 searches, 30 reads): count={len(rows)}, '
+                f'median={statistics.median(hist_times_ms):.2f} ms, p95={_percentile(hist_times_ms, 95):.2f} ms'
+            )
+
+            # 4. 60,000-combination fixture (1,480 offers -> 60,000 combinations)
+            big_p = {
+                'origins': ['VCE'],
+                'destinations': ['BCN'],
+                'start': start.isoformat(),
+                'end': (start + dt.timedelta(days=29)).isoformat(),
+                'min': 3,
+                'max': 7,
+                'roundtrip': True,
+                'alternate': False,
+                'openjaw': False,
+            }
+            offers = []
+            for day_offset in range(37):
+                day = (start + dt.timedelta(days=day_offset)).isoformat()
+                for variant in range(20):
+                    price = 30 + (variant % 5) * 7 + (day_offset % 3)
+                    dep_h = 6 + (variant // 2)
+                    dep_m = (variant % 2) * 30
+                    for o, d in (('VCE', 'BCN'), ('BCN', 'VCE')):
+                        offers.append(
+                            test_engine.make_offer(
+                                o,
+                                d,
+                                day,
+                                price,
+                                dep_time=(dep_h, dep_m),
+                                arr_time=(dep_h + 2, dep_m),
+                            )
+                        )
+
+            big_id = app.create(big_p)['id']
+            big_doc = app.load(big_id)
+            big_doc['offers'] = offers
+            big_doc['done'] = len(big_doc['tasks'])
+            big_doc['status'] = 'complete'
+            app.save(big_doc)
+            app.clear_result_cache()
+
+            # Cold first page latency (without tracemalloc overhead)
+            t0 = time.perf_counter()
+            first_page = app.get(big_id, page=1)
+            first_page_ms = (time.perf_counter() - t0) * 1000.0
+
+            # 30 repeated API reads of already-consulted page 1
+            warm_times_ms = []
+            for _ in range(30):
+                t0 = time.perf_counter()
+                r = app.get(big_id, page=1)
+                warm_times_ms.append((time.perf_counter() - t0) * 1000.0)
+                assert r['total_results'] == 60000
+            warm_times_ms.sort()
+
+            # Separate memory peak measurement on cold build + page 1
+            app.clear_result_cache()
+            tracemalloc.start()
+            app.get(big_id, page=1)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+
+            print(
+                f'60k fixture ({len(offers)} offers -> {first_page["total_results"]} results, '
+                f'best={first_page["best_price"]}, page_items={len(first_page["results"])}): '
+                f'first_page={first_page_ms:.2f} ms, peak_mem={peak_bytes / (1024 * 1024):.2f} MiB'
+            )
+            print(
+                f'30 warm in-process reads (page=1): '
+                f'min={warm_times_ms[0]:.2f} ms, '
+                f'median={statistics.median(warm_times_ms):.2f} ms, '
+                f'p95={_percentile(warm_times_ms, 95):.2f} ms, '
+                f'max={warm_times_ms[-1]:.2f} ms'
+            )
+
+            # 5. Real HTTP API benchmark on 60,000-combination fixture over localhost uvicorn
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(('127.0.0.1', 0))
+                port = sock.getsockname()[1]
+
+            app.clear_result_cache()
+            config = uvicorn.Config(app.app, host='127.0.0.1', port=port, log_level='error')
+            server = uvicorn.Server(config)
+            srv_thread = threading.Thread(target=server.run, daemon=True)
+            srv_thread.start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                for _ in range(50):
+                    try:
+                        if json.loads(opener.open(f'http://127.0.0.1:{port}/api/health', timeout=2).read())['ok']:
+                            break
+                    except Exception:
+                        time.sleep(0.05)
+
+                page_url = f'http://127.0.0.1:{port}/api/searches/{big_id}?page=1'
+                t0 = time.perf_counter()
+                first_http = json.loads(opener.open(page_url, timeout=5).read())
+                first_http_ms = (time.perf_counter() - t0) * 1000.0
+                assert first_http['total_results'] == 60000 and len(first_http['results']) == 30
+
+                http_warm_ms = []
+                for _ in range(30):
+                    t0 = time.perf_counter()
+                    resp = json.loads(opener.open(page_url, timeout=5).read())
+                    http_warm_ms.append((time.perf_counter() - t0) * 1000.0)
+                    assert resp['total_results'] == 60000 and resp['revision'] == first_http['revision']
+                http_warm_ms.sort()
+                print(
+                    f'HTTP API GET /api/searches/{{id}}?page=1 (60k fixture): '
+                    f'first_page={first_http_ms:.2f} ms; '
+                    f'30 warm reads min={http_warm_ms[0]:.2f} ms, '
+                    f'median={statistics.median(http_warm_ms):.2f} ms, '
+                    f'p95={_percentile(http_warm_ms, 95):.2f} ms, '
+                    f'max={http_warm_ms[-1]:.2f} ms'
+                )
+            finally:
+                server.should_exit = True
+                srv_thread.join(timeout=5)
+    finally:
+        app.clear_result_cache()
+        app.DB = old_db
+        for suffix in ('', '-wal', '-shm'):
+            Path(str(bench_db) + suffix).unlink(missing_ok=True)
+
 
 def main():
- serial=requests(False);parallel=requests(True)
- print(f'Simulated requests (latency 100 ms; pacing scaled 3:1): {serial:.3f}s serial, {parallel:.3f}s concurrent; {serial/parallel:.1f}x')
- Path('.runtime').mkdir(exist_ok=True)
- old=app.DB;app.DB=Path('.runtime/benchmark.sqlite3')
- try:
-  start=dt.date.today()+dt.timedelta(days=30)
-  p=dict(origins=['VCE'],destinations=['BCN'],start=start.isoformat(),end=(start+dt.timedelta(days=29)).isoformat(),min=3,max=7,roundtrip=True,alternate=False,openjaw=False)
-  i=app.create(p)['id'];j=app.load(i);offers=[]
-  for day in range(37):
-   for variant in range(5):
-    for o,d in [('VCE','BCN'),('BCN','VCE')]:
-     x=test_engine.EngineTests().offer(o,d,(start+dt.timedelta(days=day)).isoformat(),40+variant)
-     x['segments'][0]['departure']['time']=[10,variant];offers.append(x)
-  j['offers']=offers;j['done']=len(j['tasks']);app.save(j)
-  start=time.perf_counter()
-  for _ in range(10):app.combine(j)
-  baseline=time.perf_counter()-start
-  app.public(j);start=time.perf_counter()
-  for _ in range(10):app.public(j)
-  cached=time.perf_counter()-start
-  print(f'10 repeated result reads ({len(offers)} fixture offers): {baseline:.3f}s recomputed, {cached:.6f}s cached; {baseline/cached:.0f}x; results={app.public(j)["total_results"]}')
- finally:
-  app.result_snapshot.cache_clear();file=app.DB;app.DB=old
-  for suffix in ('','-wal','-shm'):Path(str(file)+suffix).unlink(missing_ok=True)
-if __name__=='__main__':main()
+    serial, parallel = benchmark_concurrency()
+    print(
+        f'Simulated concurrency (12 tasks, 100 ms latency, 3:1 pacing): '
+        f'{serial:.3f}s serial, {parallel:.3f}s concurrent; {serial / parallel:.1f}x'
+    )
+    benchmark_end_to_end()
+
+
+if __name__ == '__main__':
+    main()
