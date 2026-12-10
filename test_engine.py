@@ -161,6 +161,11 @@ class EngineTests(unittest.TestCase):
         _, tasks = app.plan(p)
         self.assertEqual(len(tasks), 7996)
         self.assertEqual(len(set(tasks)), 7996)
+        self.assertEqual(tasks[:3], [
+            ('VCE', 'BCN', '2026-06-10', '2026-06-11'),
+            ('VCE', 'BCN', '2026-06-10', ''),
+            ('BCN', 'VCE', '2026-06-11', ''),
+        ])
         est = app.estimate(p)
         self.assertEqual(est['tasks'], 7996)
 

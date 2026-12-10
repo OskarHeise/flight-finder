@@ -32,6 +32,17 @@ class SourceResponseError(RuntimeError):
     pass
 
 
+class IncompleteFlightsPage(SourceResponseError):
+    """A Flights page arrived without the search payload."""
+
+
+class TrafficVerification(SourceResponseError):
+    """The source is checking the client before serving flight data."""
+
+
+_SEARCH_CALLBACK = re.compile(r"""^\s*AF_initDataCallback\(\s*\{\s*key\s*:\s*(['"])ds:1\1\s*,""")
+
+
 def _no_results_marker(value):
     if isinstance(value, list):
         return any(_no_results_marker(item) for item in value)
@@ -209,7 +220,24 @@ def parse_flights(html):
     document = LexborHTMLParser(html)
     script = document.css_first(r'script.ds\:1')
     if script is None:
-        raise SourceResponseError('Risposta Google senza dati di ricerca (consenso o blocco della fonte).')
+        # Some pages identify the dataset only in the callback, without a CSS class.
+        script = next((node for node in document.css('script') if _SEARCH_CALLBACK.match(node.text())), None)
+    if script is None:
+        title = document.css_first('title')
+        heading = title.text().strip().casefold() if title else ''
+        page_text = html.casefold()
+        logger.warning('Missing Flights dataset: title=%r, chars=%d, scripts=%d',
+                       heading[:100], len(html), len(document.css('script')))
+        if (heading.rstrip('.…') == 'verifying'
+                or document.css_first('form[action*="/sorry/"], .g-recaptcha')
+                or any(marker in page_text for marker in ('unusual traffic', 'our systems have detected', 'not a robot'))):
+            raise TrafficVerification('La fonte sta verificando il traffico. Puoi riprendere la ricerca a ritmo ridotto.')
+        if (document.css_first('form[action*="consent.google"]')
+                or any(marker in page_text for marker in ('before you continue to google', 'consent required'))):
+            raise SourceResponseError('Google richiede il consenso. Ricerca sospesa.')
+        if not html.strip() or 'google flights' in heading:
+            raise IncompleteFlightsPage('Google Flights ha restituito una pagina incompleta.')
+        raise SourceResponseError('Pagina Google senza dati di volo riconoscibili. Puoi riprendere la ricerca più tardi.')
     script_text = script.text()
     match = re.search(r'\bdata\s*:', script_text)
     if not match:

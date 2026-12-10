@@ -214,8 +214,11 @@ function applyJobView(j, viewId, viewPage, viewDirect) {
 
   const inFlight = Number(j.in_flight || 0);
   const inFlightNote = inFlight > 0 ? ` · ${inFlight} in volo` : '';
+  const statusLabel = j.status === 'running' && j.source_wait_seconds > 0
+    ? 'Attesa della fonte · ripresa tra ' + duration(j.source_wait_seconds)
+    : states[j.status] || j.status;
   $('status').textContent =
-    (states[j.status] || j.status) +
+    statusLabel +
     ' · ' +
     j.done +
     '/' +
@@ -262,8 +265,8 @@ function applyJobView(j, viewId, viewPage, viewDirect) {
     lastRender = renderKey;
     const emptyMessage = j.status === 'running'
       ? 'Ricerca delle offerte in corso'
-      : j.error
-        ? 'La fonte non ha risposto correttamente'
+      : j.status === 'blocked'
+        ? 'Avanzamento salvato. Scegli Riprendi per continuare dalle richieste rimanenti.'
         : budget == null
           ? 'Nessuna offerta trovata'
           : 'Nessuna offerta entro il budget';

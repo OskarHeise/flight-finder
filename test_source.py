@@ -85,6 +85,12 @@ class SourceTests(unittest.TestCase):
  def test_top_and_other_flight_groups_both_included(self):
   flights=parse_flights(html(payload('flight-groups')))
   self.assertEqual(len(flights),2);self.assertEqual({x.price for x in flights},{338,189})
+ def test_callback_identifies_search_script_without_css_class(self):
+  decoy='<script>AF_initDataCallback({key:"ds:0", data:[], sideChannel:{}})</script>'
+  page=html(payload('flight-groups')).replace('<script class="ds:1">',decoy+'<script nonce="nonce">')
+  self.assertEqual({x.price for x in parse_flights(page)},{338,189})
+  with self.assertRaises(SourceResponseError):
+   parse_flights(page.replace('key: "ds:1"', 'key: "ds:10"'))
  def test_top_only_results_are_not_dropped(self):
   data=payload('flight-groups');data[3]=None
   self.assertEqual(parse_flights(html(data))[0].price,338)

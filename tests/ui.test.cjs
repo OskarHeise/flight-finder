@@ -517,3 +517,21 @@ test('partial coverage warning is shown when uncertain pairs were excluded', asy
   await new Promise(r => setImmediate(r));
   assert.equal(e.get('coverage').textContent, 'Escluse 2 combinazioni con ordine temporale incerto.');
 });
+
+test('source pause shows the wait and keeps saved progress available', async () => {
+  const view = {
+    id: 'rate-1', status: 'running', done: 216, total_tasks: 468, cached: 0,
+    total_results: 0, results: [], revision: 1, source_wait_seconds: 14,
+  };
+  const { elements: e, intervals } = setup(async url => ({
+    ok: true, status: 200, json: async () => url.includes('/rate-1?') ? view : [],
+  }), { 'flight-job': 'rate-1' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(e.get('status').textContent, /ripresa tra 14 s.*216\/468/);
+  Object.assign(view, { status: 'blocked', revision: 2, source_wait_seconds: 0, error: 'Verifica del traffico' });
+  intervals[0]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(e.get('error').textContent, view.error);
+  assert.match(e.get('results').innerHTML, /Avanzamento salvato/);
+  assert.equal(e.get('resume').disabled, false);
+});

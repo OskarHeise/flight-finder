@@ -110,6 +110,8 @@ class PerformanceTests(unittest.TestCase):
         app.clear_result_cache()
         self.old_last_call = app.last_call
         app.last_call = None
+        self.enterContext(patch.object(app, 'source_recovery_until', 0))
+        self.enterContext(patch.object(app, 'source_pause_until', 0))
         day = (REF_TODAY + dt.timedelta(days=30)).isoformat()
         self.p = {
             'origins': ['VCE'],
@@ -312,6 +314,67 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(len(executed), len(j_run['tasks']) - 1)
         self.assertNotIn(j_run['tasks'][1], executed)
 
+    def test_cached_search_completes_while_all_network_slots_are_busy(self):
+        # The second search crosses a cache window and includes both offers and empty responses.
+        days = app.CACHE_BATCH_SIZE + 3
+        end = dt.date.fromisoformat(self.p['start']) + dt.timedelta(days=days - 1)
+        params = dict(self.p, roundtrip=False, end=end.isoformat())
+        app.create(params)
+        warm = dict(params, destinations=['MAD'])
+        _, tasks = app.plan(warm)
+        with app.db() as conn:
+            for index, task in enumerate(tasks):
+                offers = [test_engine.make_offer(*task[:3], 70)] if index % 2 == 0 else []
+                conn.execute('INSERT INTO cache VALUES (?, ?, ?)',
+                             (app.cache_key(task), time.time(), json.dumps(offers)))
+
+        started = threading.Barrier(app.WORKERS + 1)
+        release = threading.Event()
+        stop = threading.Event()
+
+        def slow_query(task):
+            self.assertEqual(task[1], 'BCN')
+            started.wait(timeout=5)
+            release.wait(timeout=5)
+            return [], False
+
+        with patch.object(app, 'query', side_effect=slow_query) as query:
+            thread = threading.Thread(target=app.worker, args=(stop,))
+            thread.start()
+            try:
+                started.wait(timeout=5)
+                sid = app.create(warm)['id']
+                deadline = time.monotonic() + 3
+                while app.load_meta(sid)['status'] == 'running' and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                result = app.get(sid)
+                self.assertEqual(result['status'], 'complete')
+                self.assertEqual((result['cached'], result['done']), (days, days))
+                self.assertEqual(result['total_results'], (days + 1) // 2)
+                self.assertEqual(query.call_count, app.WORKERS)
+            finally:
+                stop.set()
+                release.set()
+                app.wake_worker()
+                thread.join(5)
+
+    def test_cache_window_skips_busy_expired_and_cancelled_tasks(self):
+        sid = app.create(self.p)['id']
+        tasks = app.load(sid)['tasks']
+        with app.db() as conn:
+            for index, task in enumerate(tasks):
+                stamp = time.time() - (app.CACHE_TTL + 1 if index == 1 else 0)
+                conn.execute('INSERT INTO cache VALUES (?, ?, ?)', (app.cache_key(task), stamp, '[]'))
+            app.action(sid, 'cancel')
+            self.assertFalse(app._next_tasks(conn, sid, [0]))
+            self.assertEqual(app.load_meta(sid)['done'], 0)
+            app.action(sid, 'resume')
+            pending = app._next_tasks(conn, sid, [0])
+        self.assertEqual(list(pending), [(1, tuple(tasks[1]))])
+        saved = app.load(sid)
+        self.assertEqual(saved['completed'], list(range(2, len(tasks))))
+        self.assertEqual(saved['cached'], len(tasks) - 2)
+
     def test_worker_overlaps_requests_and_completes(self):
         i = app.create(self.p)['id']
         stop = threading.Event()
@@ -349,16 +412,16 @@ class PerformanceTests(unittest.TestCase):
         s1 = app.create(p1)['id']
         s2 = app.create(p2)['id']
         order = []
-        lock = threading.Lock()
 
-        def fake(task):
-            with lock:
-                order.append(task[0])
-            time.sleep(0.03)
-            return [], False
+        submit = app.ThreadPoolExecutor.submit
+
+        def record_dispatch(pool, fn, sid, *args):
+            order.append(sid)
+            return submit(pool, fn, sid, *args)
 
         stop = threading.Event()
-        with patch.object(app, 'query', side_effect=fake):
+        with patch.object(app, 'query', return_value=([], False)), \
+                patch.object(app.ThreadPoolExecutor, 'submit', record_dispatch):
             thread = threading.Thread(target=app.worker, args=(stop,))
             thread.start()
             try:
@@ -375,8 +438,7 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(app.load_meta(s1)['status'], 'complete')
         self.assertEqual(app.load_meta(s2)['status'], 'complete')
         # First 4 dispatches must include both searches (not starving s2 behind s1).
-        self.assertIn('VCE', order[:4])
-        self.assertIn('TSF', order[:4])
+        self.assertEqual(order[:4], [s1, s2, s1, s2])
 
     def test_idle_worker_with_20_completed_searches_reads_no_historical_documents(self):
         # Create 20 completed searches with offers
@@ -434,6 +496,97 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(len(timestamps), 3)
         self.assertGreaterEqual(timestamps[1] - timestamps[0], 0.10)
         self.assertGreaterEqual(timestamps[2] - timestamps[1], 0.10)
+
+    def test_incomplete_page_recovers_once_and_counts_only_the_valid_response(self):
+        sid = app.create(dict(self.p, roundtrip=False))['id']
+        task = app.load(sid)['tasks'][0]
+        payload = Path('tests/fixtures/no-results.json').read_text(encoding='utf8')
+        pages = iter(['<title>Google Flights</title>',
+                      '<script class="ds:1">AF_initDataCallback({key:"ds:1",data:' + payload + '});</script>'])
+        launches = []
+
+        def respond(*args, **kwargs):
+            launches.append(time.monotonic())
+            return SimpleNamespace(status_code=200, text=next(pages))
+
+        with patch.object(app, 'source_pause_until', 0), patch.object(app, 'INCOMPLETE_PAGE_PAUSE', 0.05), \
+                patch.object(app, 'REQUEST_INTERVAL', 0), patch.object(app, 'Client') as client:
+            client.return_value.get.side_effect = respond
+            app.run_task(sid, 0, task)
+            self.assertEqual(app.query(task), ([], True))
+        meta = app.load_meta(sid)
+        self.assertEqual((meta['status'], meta['done'], meta['cached']), ('complete', 1, 0))
+        self.assertEqual(len(launches), 2)
+        self.assertGreaterEqual(launches[1] - launches[0], 0.048)
+
+    def test_repeated_incomplete_page_and_explicit_blocks_preserve_pending_task(self):
+        responses = [
+            (200, '', '<title>Google Flights</title>', 2),
+            (200, '', '<title>Google Flights</title><p>Before you continue to Google</p>', 1),
+            (200, 'https://consent.google.com/m', '<title>Google Flights</title>', 1),
+            (200, 'https://www.google.com/sorry/index', '<title>Google Flights</title>', 1),
+            (429, '', '', 1),
+            (403, '', '', 1),
+            (200, '', '<html>Unknown document</html>', 1),
+        ]
+        for status, url, body, expected_calls in responses:
+            with self.subTest(status=status, url=url, body=body), patch.object(app, 'source_pause_until', 0), \
+                    patch.object(app, 'INCOMPLETE_PAGE_PAUSE', 0), patch.object(app, 'REQUEST_INTERVAL', 0), \
+                    patch.object(app, 'Client') as client:
+                sid = app.create(self.p)['id']
+                task = app.load(sid)['tasks'][0]
+                client.return_value.get.return_value = SimpleNamespace(status_code=status, url=url, text=body)
+                app.run_task(sid, 0, task)
+                self.assertEqual(client.return_value.get.call_count, expected_calls)
+                meta = app.load_meta(sid)
+                self.assertEqual((meta['status'], meta['done']), ('blocked', 0))
+                with app.db() as conn:
+                    self.assertIsNone(conn.execute('SELECT 1 FROM cache WHERE key = ?', (app.cache_key(task),)).fetchone())
+
+    def test_cancel_during_incomplete_page_pause_prevents_retry(self):
+        sid = app.create(self.p)['id']
+        task = app.load(sid)['tasks'][0]
+        waiting = threading.Event()
+        original_wait = app.rate_cond.wait
+
+        def observe_wait(timeout):
+            waiting.set()
+            return original_wait(timeout)
+
+        with patch.object(app, 'source_pause_until', 0), patch.object(app, 'INCOMPLETE_PAGE_PAUSE', 10), \
+                patch.object(app, 'REQUEST_INTERVAL', 0), patch.object(app.rate_cond, 'wait', side_effect=observe_wait), \
+                patch.object(app, 'Client') as client:
+            client.return_value.get.return_value = SimpleNamespace(status_code=200, text='<title>Google Flights</title>')
+            thread = threading.Thread(target=app.run_task, args=(sid, 0, task))
+            thread.start()
+            try:
+                self.assertTrue(waiting.wait(2))
+            finally:
+                app.action(sid, 'cancel')
+                thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(client.return_value.get.call_count, 1)
+            self.assertEqual(app.load_meta(sid)['done'], 0)
+
+    def test_verifying_page_pauses_all_network_launches_and_paces_resume(self):
+        sid = app.create(self.p)['id']
+        task = app.load(sid)['tasks'][0]
+        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0):
+            client.return_value.get.return_value = SimpleNamespace(status_code=200, text='<title>Verifying...</title>')
+            app.run_task(sid, 0, task)
+            self.assertEqual(client.return_value.get.call_count, 1)
+            failed = app.get(sid)
+            self.assertIn('verificando il traffico', failed['error'])
+            self.assertEqual((failed['status'], failed['done']), ('blocked', 0))
+            resumed = app.action(sid, 'resume')
+            self.assertGreaterEqual(resumed['source_wait_seconds'], app.VERIFICATION_PAUSE - 1)
+            self.assertGreaterEqual(app.source_recovery_until, app.source_pause_until + app.RECOVERY_DURATION)
+            # The next admission, even for a different search, uses the recovery interval.
+            with patch.object(app, 'source_pause_until', 0), patch.object(app, 'RECOVERY_INTERVAL', 0.06):
+                app.last_call = time.monotonic()
+                before = app.last_call
+                app._wait_for_source(None)
+                self.assertGreaterEqual(app.last_call - before, 0.059)
 
     def test_identical_queries_coalesced(self):
         calls = 0

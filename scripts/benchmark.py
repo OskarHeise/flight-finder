@@ -8,8 +8,8 @@ import threading
 import time
 import tracemalloc
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import uvicorn
@@ -28,32 +28,44 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
     return sorted_values[idx]
 
 
-def benchmark_concurrency() -> tuple[float, float]:
-    lock = threading.Lock()
-    last = 0.0
+def benchmark_search_queue(params: dict) -> None:
+    _, tasks = app.plan(params)
+    payload = (app.ROOT / 'tests/fixtures/no-results.json').read_text(encoding='utf8')
+    html = '<script class="ds:1">AF_initDataCallback({key:"ds:1",data:' + payload + ',sideChannel:{}});</script>'
 
-    def run(parallel: bool) -> float:
-        nonlocal last
-        last = 0.0
+    def slow_response(*args, **kwargs):
+        time.sleep(0.25)
+        return SimpleNamespace(status_code=200, text=html)
 
-        def task(_):
-            nonlocal last
-            with lock:
-                time.sleep(max(0.0, 0.03 - (time.perf_counter() - last)))
-                last = time.perf_counter()
-            time.sleep(0.1)
+    for warm in (False, True):
+        if warm:
+            with app.db() as conn, app._tx(conn):
+                for origin, dest, day, ret in tasks:
+                    offer = test_engine.make_offer(origin, dest, day, 80, return_date=ret,
+                                                   kind='roundtrip' if ret else 'oneway')
+                    conn.execute('INSERT OR REPLACE INTO cache VALUES (?, ?, ?)',
+                                 (app.cache_key((origin, dest, day, ret)), time.time(), json.dumps([offer])))
 
-        t0 = time.perf_counter()
-        if parallel:
-            with ThreadPoolExecutor(max_workers=app.WORKERS) as pool:
-                list(pool.map(task, range(12)))
-        else:
-            for i in range(12):
-                time.sleep(0.09 if i else 0.0)
-                time.sleep(0.1)
-        return time.perf_counter() - t0
-
-    return run(False), run(True)
+        stop = threading.Event()
+        with patch.object(app, 'REQUEST_INTERVAL', 0.04), patch.object(app, 'Client') as client:
+            client.return_value.get.side_effect = slow_response
+            worker = threading.Thread(target=app.worker, args=(stop,))
+            worker.start()
+            try:
+                begin = time.perf_counter()
+                sid = app.create(params)['id']
+                while (meta := app.load_meta(sid))['status'] == 'running' and time.perf_counter() - begin < 30:
+                    time.sleep(0.005)
+                elapsed = time.perf_counter() - begin
+                assert meta['status'] == 'complete' and meta['done'] == len(tasks), meta
+                assert meta['cached'] == (len(tasks) if warm else 0)
+                assert client.return_value.get.call_count == len(tasks) - meta['cached']
+                print(f'Search queue ({len(tasks)} tasks, {meta["cached"]} cached, '
+                      f'250 ms simulated latency, 40 ms pacing): {elapsed:.3f} s')
+            finally:
+                stop.set()
+                app.wake_worker()
+                worker.join()
 
 
 def benchmark_end_to_end() -> None:
@@ -281,6 +293,8 @@ def benchmark_end_to_end() -> None:
             finally:
                 server.should_exit = True
                 srv_thread.join(timeout=5)
+
+            benchmark_search_queue(default_p)
     finally:
         app.clear_result_cache()
         app.DB = old_db
@@ -288,14 +302,5 @@ def benchmark_end_to_end() -> None:
             Path(str(bench_db) + suffix).unlink(missing_ok=True)
 
 
-def main():
-    serial, parallel = benchmark_concurrency()
-    print(
-        f'Simulated concurrency (12 tasks, 100 ms latency, 3:1 pacing): '
-        f'{serial:.3f}s serial, {parallel:.3f}s concurrent; {serial / parallel:.1f}x'
-    )
-    benchmark_end_to_end()
-
-
 if __name__ == '__main__':
-    main()
+    benchmark_end_to_end()

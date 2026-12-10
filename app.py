@@ -9,13 +9,14 @@ import time
 import urllib.request
 import uuid
 from bisect import bisect_right
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, HTTPException
@@ -24,7 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from fast_flights import FlightQuery, create_query
 from primp import Client
 
-from flight_source import SourceResponseError, parse_flights as parse
+from flight_source import IncompleteFlightsPage, SourceResponseError, TrafficVerification, parse_flights as parse
 
 ROOT = Path(__file__).parent
 DB = ROOT / 'searches.sqlite3'
@@ -32,8 +33,13 @@ AIRPORTS_PATH = ROOT / 'airports.json'
 TIMEZONES_PATH = ROOT / 'airport_timezones.json'
 
 SCHEMA_VERSION = 1
-WORKERS = 3
+WORKERS = 6
+CACHE_BATCH_SIZE = 32
 REQUEST_INTERVAL = 1.0
+INCOMPLETE_PAGE_PAUSE = 15.0
+VERIFICATION_PAUSE = 60.0
+RECOVERY_INTERVAL = 4.0
+RECOVERY_DURATION = 15 * 60
 CACHE_TTL = 1800
 MAX_TASKS = 30000
 DEFAULT_PAGE_SIZE = 5
@@ -46,6 +52,8 @@ write_lock = threading.RLock()
 schema_lock = threading.RLock()
 rate_cond = threading.Condition()
 last_call: float | None = None
+source_pause_until = 0.0
+source_recovery_until = 0.0
 
 worker_wake = threading.Event()
 _in_flight_lock = threading.Lock()
@@ -411,12 +419,20 @@ def plan(p: dict, today: dt.date | None = None):
                 for n in range(low, high + 1):
                     add_unique((o, d, day, ret_dates[day_idx + n - low]))
 
+    # Start with one comparable A/R quote and both legs of a possible split fare.
+    first_tasks = []
+    if roundtrip:
+        o, d = out_pairs[0]
+        day, ret = out_dates[0], ret_dates[0]
+        first_tasks = [(o, d, day, ret), (o, d, day, ''), (d, o, ret, '')]
+        tasks.difference_update(first_tasks)
+
     origins_set = set(origins)
     ordered = sorted(
         tasks,
         key=lambda t: (t[2], bool(t[3]), t[0] not in origins_set, t[0], t[1], t[3]),
     )
-    return normalized, ordered
+    return normalized, first_tasks + ordered
 
 
 # ---------------------------------------------------------------------------
@@ -889,35 +905,38 @@ def _search_is_running(search_id: str) -> bool:
 
 
 def _complete_task(search_id: str, task_index: int, offers: list[dict], cached: bool) -> None:
-    """Update only the completed task row, append its offers, and bump counters atomically."""
-    now = time.time()
-    with write_lock, db() as conn:
-        with _tx(conn):
-            cur = conn.execute(
-                """
-                UPDATE search_tasks
-                SET status = 'done', cached = ?, completed_at = ?
-                WHERE search_id = ? AND task_index = ? AND status = 'pending'
-                """,
-                (int(bool(cached)), now, search_id, task_index),
-            )
-            if cur.rowcount == 0:
-                return
-            _insert_offers(conn, search_id, offers, task_index=task_index)
-            conn.execute(
-                """
-                UPDATE searches
-                SET done = done + 1,
-                    cached = cached + ?,
-                    revision = revision + 1,
-                    status = CASE
-                        WHEN status = 'running' AND done + 1 >= total_tasks THEN 'complete'
-                        ELSE status
-                    END
-                WHERE id = ?
-                """,
-                (int(bool(cached)), search_id),
-            )
+    with write_lock, db() as conn, _tx(conn):
+        _store_task_result(conn, search_id, task_index, offers, cached, time.time())
+
+
+def _store_task_result(
+    conn: sqlite3.Connection, search_id: str, task_index: int, offers: list[dict], cached: bool, completed_at: float,
+) -> None:
+    cur = conn.execute(
+        """
+        UPDATE search_tasks
+        SET status = 'done', cached = ?, completed_at = ?
+        WHERE search_id = ? AND task_index = ? AND status = 'pending'
+        """,
+        (int(bool(cached)), completed_at, search_id, task_index),
+    )
+    if cur.rowcount == 0:
+        return
+    _insert_offers(conn, search_id, offers, task_index=task_index)
+    conn.execute(
+        """
+        UPDATE searches
+        SET done = done + 1,
+            cached = cached + ?,
+            revision = revision + 1,
+            status = CASE
+                WHEN status = 'running' AND done + 1 >= total_tasks THEN 'complete'
+                ELSE status
+            END
+        WHERE id = ?
+        """,
+        (int(bool(cached)), search_id),
+    )
 
 
 def _record_task_error(search_id: str, message: str) -> None:
@@ -926,13 +945,12 @@ def _record_task_error(search_id: str, message: str) -> None:
             conn.execute(
                 """
                 UPDATE searches
-                SET status = CASE WHEN status = 'running' THEN 'blocked' ELSE status END,
-                    error = ?,
-                    revision = revision + 1
-                WHERE id = ?
+                SET status = 'blocked', error = ?, revision = revision + 1
+                WHERE id = ? AND status = 'running'
                 """,
                 (message, search_id),
             )
+    _notify_rate_waiters()
 
 
 # ---------------------------------------------------------------------------
@@ -962,8 +980,65 @@ def _coalesce_lock(key: str):
                 _query_locks[key] = (lock, count - 1)
 
 
-def fetch_query(t, should_continue=None):
+def _pace_source_recovery(pause: float) -> None:
+    global source_pause_until, source_recovery_until
+    with rate_cond:
+        source_pause_until = max(source_pause_until, time.monotonic() + pause)
+        source_recovery_until = max(source_recovery_until, source_pause_until + RECOVERY_DURATION)
+
+
+def _wait_for_source(should_continue):
     global last_call
+    with rate_cond:
+        while True:
+            if should_continue is not None and not should_continue():
+                raise TaskAborted()
+            now = time.monotonic()
+            interval = max(REQUEST_INTERVAL, RECOVERY_INTERVAL) if now < source_recovery_until else REQUEST_INTERVAL
+            wait = 0.0 if last_call is None else interval - (now - last_call)
+            wait = max(wait, source_pause_until - now)
+            if wait <= 0:
+                # Admit the prepared request in the same order as status changes.
+                with write_lock:
+                    if should_continue is not None and not should_continue():
+                        raise TaskAborted()
+                    last_call = time.monotonic()
+                break
+            rate_cond.wait(timeout=wait)
+
+
+def _request_flights(client, params, should_continue):
+    global source_pause_until
+    for attempt in range(2):
+        _wait_for_source(should_continue)
+        res = client.get(
+            'https://www.google.com/travel/flights',
+            params=params,
+            headers={'Cookie': 'SOCS=CAI'},
+        )
+        final_url = urlsplit(str(getattr(res, 'url', '')))
+        html = res.text
+        if res.status_code in (429, 403) or final_url.path.startswith('/sorry/') or 'unusual traffic' in html.lower():
+            raise SourceResponseError('Google ha limitato le richieste. Ricerca sospesa: riprova più tardi.')
+        if final_url.hostname == 'consent.google.com':
+            raise SourceResponseError('Google richiede il consenso. Ricerca sospesa.')
+        if res.status_code != 200:
+            raise SourceResponseError('Fonte non disponibile: HTTP ' + str(res.status_code))
+        try:
+            return parse(html)
+        except TrafficVerification:
+            _pace_source_recovery(VERIFICATION_PAUSE)
+            raise
+        except IncompleteFlightsPage as exc:
+            with rate_cond:
+                source_pause_until = max(source_pause_until, time.monotonic() + INCOMPLETE_PAGE_PAUSE)
+            if attempt:
+                raise SourceResponseError(
+                    'Google Flights ha restituito due pagine incomplete. Avanzamento salvato. Riprova più tardi.'
+                ) from exc
+
+
+def fetch_query(t, should_continue=None):
     key = cache_key(t)
     with db() as conn:
         row = conn.execute('SELECT stamp, data FROM cache WHERE key = ?', (key,)).fetchone()
@@ -983,39 +1058,7 @@ def fetch_query(t, should_continue=None):
     )
     params = q.params()
     client = Client(impersonate='chrome_145', timeout=40)
-    with rate_cond:
-        while True:
-            if should_continue is not None and not should_continue():
-                raise TaskAborted()
-            now = time.monotonic()
-            wait = 0.0 if last_call is None else REQUEST_INTERVAL - (now - last_call)
-            if wait <= 0:
-                # Admit the prepared request in the same order as status changes.
-                with write_lock:
-                    if should_continue is not None and not should_continue():
-                        raise TaskAborted()
-                    last_call = time.monotonic()
-                break
-            rate_cond.wait(timeout=min(wait, 0.05))
-
-    res = client.get(
-        'https://www.google.com/travel/flights',
-        params=params,
-        headers={'Cookie': 'SOCS=CAI'},
-    )
-    if res.status_code in (429, 403) or 'unusual traffic' in res.text.lower():
-        raise RuntimeError('Google ha limitato le richieste. Ricerca sospesa: riprova più tardi.')
-    if res.status_code != 200:
-        raise RuntimeError('Fonte non disponibile: HTTP ' + str(res.status_code))
-    html = res.text
-    try:
-        flights = parse(html)
-    except SourceResponseError:
-        raise
-    except Exception as exc:
-        raise RuntimeError(
-            'Risposta Google non leggibile (consenso, blocco o formato cambiato). Nessun prezzo dedotto.'
-        ) from exc
+    flights = _request_flights(client, params, should_continue)
 
     stamp = dt.datetime.now(dt.timezone.utc).isoformat()
     offers = []
@@ -1436,7 +1479,7 @@ def combine(j: dict) -> list[dict]:
 # Worker & Task Execution
 # ---------------------------------------------------------------------------
 
-def run_task(search_id: str, index: int, task) -> None:
+def run_task(search_id: str, index: int, task, stop: threading.Event | None = None) -> None:
     _mark_in_flight(search_id, index)
     try:
         with db() as conn:
@@ -1452,7 +1495,9 @@ def run_task(search_id: str, index: int, task) -> None:
         if not row or row[0] != 'running' or row[1] != 'pending':
             return
 
-        should_continue = lambda: _search_is_running(search_id)
+        def should_continue():
+            return (stop is None or not stop.is_set()) and _search_is_running(search_id)
+
         if query is _DEFAULT_QUERY:
             offers, cached = query(task, should_continue=should_continue)
         else:
@@ -1469,12 +1514,50 @@ def run_task(search_id: str, index: int, task) -> None:
         wake_worker()
 
 
+def _next_tasks(conn: sqlite3.Connection, search_id: str, busy: list[int]) -> deque:
+    """Consume fresh cache entries together and return network candidates in queue order."""
+    exclude = ''
+    if busy:
+        exclude = 'AND task_index NOT IN (' + ','.join('?' for _ in busy) + ')'
+    rows = conn.execute(
+        f"""
+        SELECT task_index, origin, destination, dep_date, ret_date
+        FROM search_tasks WHERE search_id = ? AND status = 'pending' {exclude}
+        ORDER BY task_index LIMIT ?
+        """,
+        (search_id, *busy, CACHE_BATCH_SIZE),
+    ).fetchall()
+    if not rows:
+        return deque()
+
+    candidates = [(row[0], row[1:], cache_key(row[1:])) for row in rows]
+    keys = [key for _, _, key in candidates]
+    placeholders = ','.join('?' for _ in keys)
+    cached = dict(conn.execute(
+        f'SELECT key, data FROM cache WHERE key IN ({placeholders}) AND stamp > ?',
+        (*keys, time.time() - CACHE_TTL),
+    ))
+    if cached:
+        with write_lock, _tx(conn):
+            status = conn.execute('SELECT status FROM searches WHERE id = ?', (search_id,)).fetchone()
+            if not status or status[0] != 'running':
+                return deque()
+            completed_at = time.time()
+            for index, _, key in candidates:
+                if key in cached:
+                    _store_task_result(conn, search_id, index, json.loads(cached[key]), True, completed_at)
+        # More hits may be waiting beyond this window, even while the network pool is full.
+        if len(rows) == CACHE_BATCH_SIZE:
+            wake_worker()
+    return deque((index, task) for index, task, key in candidates if key not in cached)
+
+
 def worker(stop: threading.Event) -> None:
     pending: dict[tuple[str, int], object] = {}
     rr_last_id: str | None = None
     should_check = True
 
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+    with db() as conn, ThreadPoolExecutor(max_workers=WORKERS) as pool:
         while not stop.is_set():
             finished = [key for key, fut in pending.items() if fut.done()]
             if finished:
@@ -1482,66 +1565,45 @@ def worker(stop: threading.Event) -> None:
                     pending.pop(key, None)
                 should_check = True
 
-            if should_check and len(pending) < WORKERS:
+            if should_check:
                 worker_wake.clear()
                 should_check = False
-                with db() as conn:
-                    active_ids = [
-                        r[0]
-                        for r in conn.execute(
-                            "SELECT id FROM searches WHERE status = 'running' ORDER BY seq ASC"
-                        ).fetchall()
-                    ]
-                    if active_ids:
-                        if rr_last_id in active_ids:
-                            start_idx = (active_ids.index(rr_last_id) + 1) % len(active_ids)
-                            order = active_ids[start_idx:] + active_ids[:start_idx]
-                        else:
-                            order = active_ids
+                active_ids = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT id FROM searches WHERE status = 'running' ORDER BY seq ASC"
+                    ).fetchall()
+                ]
+                if active_ids:
+                    if rr_last_id in active_ids:
+                        start_idx = (active_ids.index(rr_last_id) + 1) % len(active_ids)
+                        order = active_ids[start_idx:] + active_ids[:start_idx]
+                    else:
+                        order = active_ids
 
-                        dispatched_any = True
-                        while len(pending) < WORKERS and dispatched_any:
-                            dispatched_any = False
-                            for sid in order:
-                                if len(pending) >= WORKERS:
-                                    break
-                                active_for_sid = [idx for (s, idx) in pending.keys() if s == sid]
-                                if active_for_sid:
-                                    placeholders = ','.join('?' for _ in active_for_sid)
-                                    row = conn.execute(
-                                        f"""
-                                        SELECT task_index, origin, destination, dep_date, ret_date
-                                        FROM search_tasks
-                                        WHERE search_id = ? AND status = 'pending'
-                                          AND task_index NOT IN ({placeholders})
-                                        ORDER BY task_index ASC
-                                        LIMIT 1
-                                        """,
-                                        [sid, *active_for_sid],
-                                    ).fetchone()
-                                else:
-                                    row = conn.execute(
-                                        """
-                                        SELECT task_index, origin, destination, dep_date, ret_date
-                                        FROM search_tasks
-                                        WHERE search_id = ? AND status = 'pending'
-                                        ORDER BY task_index ASC
-                                        LIMIT 1
-                                        """,
-                                        (sid,),
-                                    ).fetchone()
-                                if row is None:
-                                    continue
-                                t_idx = row[0]
-                                task = (row[1], row[2], row[3], row[4])
-                                _mark_in_flight(sid, t_idx)
-                                try:
-                                    pending[(sid, t_idx)] = pool.submit(run_task, sid, t_idx, task)
-                                except Exception:
-                                    _clear_in_flight(sid, t_idx)
-                                    raise
-                                rr_last_id = sid
-                                dispatched_any = True
+                    queues = deque()
+                    for sid in order:
+                        busy = [idx for s, idx in pending if s == sid]
+                        try:
+                            tasks = _next_tasks(conn, sid, busy)
+                        except Exception as exc:
+                            _record_task_error(sid, str(exc))
+                            continue
+                        if tasks:
+                            queues.append((sid, tasks))
+
+                    while queues and len(pending) < WORKERS:
+                        sid, tasks = queues.popleft()
+                        t_idx, task = tasks.popleft()
+                        _mark_in_flight(sid, t_idx)
+                        try:
+                            pending[(sid, t_idx)] = pool.submit(run_task, sid, t_idx, task, stop)
+                        except Exception:
+                            _clear_in_flight(sid, t_idx)
+                            raise
+                        rr_last_id = sid
+                        if tasks:
+                            queues.append((sid, tasks))
 
             if stop.is_set():
                 break
@@ -1636,6 +1698,7 @@ def public(search_id: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE, direct
         'page_size': limit,
         'best_price': snapshot.best_price if total_results else None,
         'elapsed_seconds': round(elapsed),
+        'source_wait_seconds': max(0, round(source_pause_until - time.monotonic())) if meta['status'] == 'running' else 0,
         'eta_seconds': eta if meta['status'] == 'running' else 0,
         'partial_coverage': uncertain > 0,
         'uncertain_excluded': uncertain,
@@ -1722,6 +1785,8 @@ def action(i: str, action: str):
     if action == 'cancel':
         _notify_rate_waiters()
     else:
+        if status == 'blocked':
+            _pace_source_recovery(0)
         wake_worker()
     return public(i)
 
