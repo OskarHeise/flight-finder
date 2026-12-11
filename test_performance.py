@@ -493,9 +493,9 @@ class PerformanceTests(unittest.TestCase):
 
         submit = app.ThreadPoolExecutor.submit
 
-        def record_dispatch(pool, fn, sid, *args):
+        def record_dispatch(pool, fn, sid, *args, **kwargs):
             order.append(sid)
-            return submit(pool, fn, sid, *args)
+            return submit(pool, fn, sid, *args, **kwargs)
 
         stop = threading.Event()
         with patch.object(app, 'query', return_value=([], False)), \

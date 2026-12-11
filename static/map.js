@@ -1,4 +1,4 @@
-const MAP_COLORS = { origins: '#8eb8ff', destinations: '#d3a9ff' };
+const MAP_COLORS = { origins: '#16735a', destinations: '#aa4e2e' };
 const DEFAULT_RADIUS = 150;
 
 function nearestLongitude(longitude, reference) {
@@ -34,11 +34,11 @@ async function loadBasemap(map, visibleAirports) {
   const renderer = L.canvas({ pane: 'geography', padding: 0.3 });
   L.geoJSON(data.land, {
     renderer, interactive: false, smoothFactor: 0.9,
-    style: { color: '#315861', opacity: 0.85, weight: 0.9, fillColor: '#1b3d42', fillOpacity: 1 },
+    style: { color: '#b5c7ba', opacity: 0.9, weight: 1, fillColor: '#f5f4e9', fillOpacity: 1 },
   }).addTo(map);
   L.geoJSON(data.rivers, {
     renderer, interactive: false,
-    style: { color: '#31555e', weight: 0.75, opacity: 0.7 },
+    style: { color: '#a3c6cb', weight: 0.85, opacity: 0.85 },
   }).addTo(map);
 
   const labelPane = map.createPane('mapLabels');
@@ -99,9 +99,10 @@ function createAirportMap({ airports, getCodes, setCodes }) {
   const areas = {};
   const areaLayers = {};
   const radiusBySide = { origins: DEFAULT_RADIUS, destinations: DEFAULT_RADIUS };
-  let mode = 'circle';
+  let mode = 'browse';
   let vertices = [];
   let previewLine = null;
+  let routeKey = '';
 
   const side = () => el('side').value;
   const selectedAirports = id => [...new Set(getCodes(id))].map(code => airports.get(code)).filter(Boolean);
@@ -119,10 +120,13 @@ function createAirportMap({ airports, getCodes, setCodes }) {
     });
   }
 
-  function refreshRoutes() {
-    routeLayers.clearLayers();
+  function refreshRoutes(force = false) {
     const origins = selectedAirports('origins');
     const destinations = selectedAirports('destinations');
+    const key = JSON.stringify([origins.map(airport => airport.iata), destinations.map(airport => airport.iata)]);
+    if (!force && key === routeKey) return;
+    routeKey = key;
+    routeLayers.clearLayers();
     const showCodes = origins.length + destinations.length <= 10;
     const labelBoxes = [];
 
@@ -136,7 +140,7 @@ function createAirportMap({ airports, getCodes, setCodes }) {
           if (path.at(-1).lng < -180) offsets.push(360);
           for (const offset of offsets) {
             L.polyline(path.map(({ lat, lng }) => [lat, lng + offset]), {
-              color: '#7fa8f3', opacity: 0.83, weight: 2, dashArray: '4 7', interactive: false,
+              color: '#348478', opacity: 0.78, weight: 2, dashArray: '4 6', interactive: false,
             }).addTo(routeLayers);
           }
         }
@@ -152,7 +156,7 @@ function createAirportMap({ airports, getCodes, setCodes }) {
           fillColor: color, fillOpacity: 0.2, interactive: false,
         }).addTo(routeLayers);
         const airportDot = L.circleMarker(point, {
-          radius: showCodes ? 4 : 3, color: '#182b42', weight: 1.25, fillColor: color, fillOpacity: 1,
+          radius: showCodes ? 4.5 : 3, color: '#fff', weight: 1.5, fillColor: color, fillOpacity: 1,
         }).addTo(routeLayers);
         const { x, y } = map.latLngToLayerPoint(point);
         const preferred = id === 'origins' ? ['right', 'left'] : ['left', 'right'];
@@ -171,7 +175,7 @@ function createAirportMap({ airports, getCodes, setCodes }) {
         label.textContent = direction ? airport.iata : [airport.iata, airport.city].filter(Boolean).join(' · ');
         airportDot.bindTooltip(label, {
           permanent: Boolean(direction), direction: direction || 'auto',
-          className: 'airport-map-label',
+          className: 'airport-map-label ' + id,
         });
       }
     }
@@ -248,7 +252,7 @@ function createAirportMap({ airports, getCodes, setCodes }) {
     }
     for (const vertex of vertices) {
       L.circleMarker(vertex, {
-        radius: 4, color, fillColor: '#122336', fillOpacity: 1, weight: 2, interactive: false,
+        radius: 4, color, fillColor: '#fff', fillOpacity: 1, weight: 2, interactive: false,
       }).addTo(draftLayer);
     }
   }
@@ -257,27 +261,30 @@ function createAirportMap({ airports, getCodes, setCodes }) {
     const circle = mode === 'circle';
     const id = side();
     const area = areas[id];
-    el('map').classList.add('drawing-map');
-    el('circleTool').classList.toggle('active', circle);
-    el('polygonTool').classList.toggle('active', !circle);
-    el('circleTool').setAttribute('aria-pressed', circle);
-    el('polygonTool').setAttribute('aria-pressed', !circle);
+    el('map').classList.toggle('drawing-map', mode !== 'browse');
+    for (const [tool, value] of [['browseTool', 'browse'], ['circleTool', 'circle'], ['polygonTool', 'polygon']]) {
+      el(tool).classList.toggle('active', mode === value);
+      el(tool).setAttribute('aria-pressed', mode === value);
+    }
     el('radiusControl').hidden = !circle;
     el('radius').value = radiusBySide[id];
     el('radiusText').textContent = radiusBySide[id] + ' km';
-    el('polygonActions').hidden = circle || !vertices.length;
+    el('polygonActions').hidden = mode !== 'polygon' || !vertices.length;
     el('undoVertex').disabled = !vertices.length;
     el('finishPolygon').disabled = !canClosePolygon();
-    el('clearArea').disabled = !area && !vertices.length;
+    el('clearArea').hidden = el('clearArea').disabled = !area && !vertices.length;
     el('clearArea').textContent = vertices.length ? 'Annulla disegno' : 'Rimuovi area';
     el('mapHint').textContent = circle
-      ? 'Tocca la mappa per posizionare il cerchio. Trascina il centro per spostarlo.'
-      : 'Tocca la mappa per aggiungere almeno tre vertici, poi scegli Chiudi area.';
+      ? 'Tocca la mappa o premi Invio per posizionare il cerchio. Trascina il centro per spostarlo.'
+      : mode === 'polygon'
+        ? 'Aggiungi almeno tre vertici sulla mappa, poi scegli Chiudi area.'
+        : 'Usa Cerchio o Poligono per selezionare gli aeroporti di un’area.';
     if (airports.size) {
       const count = area?.codes.length;
-      el('catalog').textContent = count == null
-        ? airports.size.toLocaleString('it-IT') + ' aeroporti nel catalogo OurAirports'
+      const label = count == null
+        ? airports.size.toLocaleString('it-IT', { useGrouping: 'always' }) + ' aeroporti nel catalogo'
         : `${count.toLocaleString('it-IT')} ${count === 1 ? 'aeroporto' : 'aeroporti'} nell’area ${id === 'origins' ? 'di partenza' : 'di destinazione'}`;
+      if (el('catalog').textContent !== label) el('catalog').textContent = label;
     }
   }
 
@@ -288,7 +295,7 @@ function createAirportMap({ airports, getCodes, setCodes }) {
   }
 
   function addPoint(point) {
-    if (!airports.size) return;
+    if (!airports.size || mode === 'browse') return;
     const id = side();
     if (mode === 'circle') {
       commitArea(id, { type: 'circle', center: point, radius: radiusBySide[id] });
@@ -301,7 +308,7 @@ function createAirportMap({ airports, getCodes, setCodes }) {
     }
   }
 
-  map.on('zoomend', refreshRoutes);
+  map.on('zoomend', () => refreshRoutes(true));
   map.on('click', event => addPoint(event.latlng));
   map.on('mousemove', event => {
     if (!vertices.length) return;
@@ -313,17 +320,20 @@ function createAirportMap({ airports, getCodes, setCodes }) {
     }).addTo(draftLayer);
   });
   el('map').addEventListener('keydown', event => {
-    if (event.key === 'Enter' && event.target === el('map')) {
+    if (event.target !== el('map') || mode === 'browse') return;
+    if (event.key === 'Enter') {
       event.preventDefault();
       addPoint(map.getCenter());
     }
+    if (event.key === 'Escape') setMode('browse');
   });
 
+  el('browseTool').onclick = () => setMode('browse');
   el('circleTool').onclick = () => setMode('circle');
   el('polygonTool').onclick = () => setMode('polygon');
   el('side').onchange = () => {
     resetDraft();
-    setMode(areas[side()]?.type || mode);
+    setMode(mode === 'browse' ? mode : areas[side()]?.type || mode);
   };
   el('radius').oninput = () => {
     const id = side();
@@ -377,17 +387,16 @@ function createAirportMap({ airports, getCodes, setCodes }) {
       [areas.origins, areas.destinations] = [areas.destinations, areas.origins];
       [radiusBySide.origins, radiusBySide.destinations] = [radiusBySide.destinations, radiusBySide.origins];
       resetDraft();
-      setMode(areas[side()]?.type || mode);
+      setMode(mode === 'browse' ? mode : areas[side()]?.type || mode);
       sides.forEach(renderArea);
       refreshRoutes();
     },
     clearAreas() {
-      resetDraft();
       for (const id of sides) {
         delete areas[id];
         renderArea(id);
       }
-      renderTools();
+      setMode('browse');
       refreshRoutes();
     },
   };

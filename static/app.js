@@ -2,12 +2,18 @@ const $ = id => document.getElementById(id);
 
 const ROUTE_FIELDS = ['origins', 'destinations'];
 const PAGE_SIZE = 5;
+const ESTIMATE_IDLE = 'Stima di richieste e tempi';
 const airportByCode = new Map();
+const number = new Intl.NumberFormat('it-IT');
+const price = new Intl.NumberFormat('it-IT', { style: 'currency', currency: 'EUR' });
+const calendarDay = new Intl.DateTimeFormat('it-IT', { day: 'numeric', month: 'short', timeZone: 'UTC' });
 let airportIndex = [];
 let airportMap;
-let job = localStorage.getItem('flight-job');
+let job = storedJob();
+let restoreCriteria = Boolean(job);
 let page = 1;
 let roundtrip = true;
+let estimateSeq = 0;
 
 const states = {
   running: 'Ricerca in corso',
@@ -17,12 +23,7 @@ const states = {
   interrupted: 'Ricerca da riprendere',
 };
 
-const money = n =>
-  new Intl.NumberFormat('it-IT', {
-    style: 'currency',
-    currency: 'EUR',
-    maximumFractionDigits: 2,
-  }).format(n);
+const money = n => price.format(n);
 
 const esc = s =>
   String(s ?? '').replace(
@@ -31,20 +32,45 @@ const esc = s =>
   );
 
 const iso = d => d.toLocaleDateString('sv-SE');
+function date(value) {
+  const day = value && new Date(value + 'T12:00:00Z');
+  return day && !Number.isNaN(+day) ? calendarDay.format(day) : '';
+}
+const dateRange = (start, end) => end && end !== start ? `${date(start)} – ${date(end)}` : date(start);
 
-const date = s =>
-  new Date(...s.split('-').map((v, i) => (i === 1 ? Number(v) - 1 : Number(v)))).toLocaleDateString('it-IT', {
-    day: 'numeric',
-    month: 'short',
-  });
+function addDays(day, offset) {
+  const value = new Date(day + 'T12:00:00');
+  value.setDate(value.getDate() + offset);
+  return iso(value);
+}
 
 const duration = s =>
   s == null ? 'In calcolo' : s < 60 ? Math.ceil(s) + ' s' : s < 3600 ? Math.ceil(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h';
 
-const now = new Date();
-$('start').value = iso(now);
-$('end').value = iso(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 6));
-$('start').min = $('end').min = iso(now);
+const today = iso(new Date());
+$('start').value = $('start').min = $('end').min = today;
+$('end').value = addDays(today, 6);
+
+function storedJob() {
+  try {
+    return localStorage.getItem('flight-job') || null;
+  } catch {
+    return null;
+  }
+}
+
+function storeJob(id) {
+  try {
+    localStorage.setItem('flight-job', id || '');
+  } catch {
+    // The current search is still usable when browser storage is disabled.
+  }
+}
+
+function setText(id, value) {
+  const element = $(id);
+  if (element.textContent !== value) element.textContent = value;
+}
 
 async function api(path, data) {
   const response = await fetch(
@@ -64,10 +90,11 @@ async function api(path, data) {
     body = null;
   }
   if (!response.ok) {
-    const error = new Error(typeof body?.detail === 'string' ? body.detail : 'Richiesta non valida');
+    const error = new Error(typeof body?.detail === 'string' ? body.detail : 'Il server ha restituito un errore.');
     error.status = response.status;
     throw error;
   }
+  if (body === null) throw new Error('Risposta del server non leggibile.');
   return body;
 }
 
@@ -76,7 +103,7 @@ function err(e) {
 }
 
 function formError(e) {
-  $('formError').textContent = e?.message || '';
+  setText('formError', e?.message || '');
 }
 
 function routeCodes(id) {
@@ -105,20 +132,77 @@ function mode(value) {
   $('one').classList.toggle('active', !roundtrip);
   $('round').setAttribute('aria-pressed', roundtrip);
   $('one').setAttribute('aria-pressed', !roundtrip);
-  $('stay').hidden = $('fastMode').hidden = $('options').hidden = !roundtrip;
+  $('stay').hidden = $('tripOptions').hidden = $('fastMode').hidden = $('options').hidden = !roundtrip;
 }
 
-$('round').onclick = () => mode(true);
-$('one').onclick = () => mode(false);
+for (const [id, value] of [['round', true], ['one', false]]) {
+  $(id).onclick = () => {
+    if (roundtrip === value) return;
+    mode(value);
+    criteriaChanged();
+  };
+}
+
+function clearFieldError() {
+  for (const id of [...ROUTE_FIELDS, 'start', 'end', 'min', 'max', 'budget']) {
+    $(id).removeAttribute('aria-invalid');
+  }
+  formError();
+}
+
+function criteriaChanged() {
+  restoreCriteria = false;
+  estimateSeq++;
+  $('estimateText').textContent = ESTIMATE_IDLE;
+  clearFieldError();
+}
+
+function invalidField(id, message) {
+  $(id).setAttribute('aria-invalid', 'true');
+  formError(new Error(message));
+  $(id).focus();
+  return false;
+}
+
+function validateTrip(p, manual = false) {
+  for (const [id, label] of [['origins', 'partenza'], ['destinations', 'destinazione']]) {
+    if (!p[id].length || p[id].some(code => !/^[A-Z]{3}$/.test(code))) {
+      return invalidField(id, `Scegli un aeroporto di ${label} dai suggerimenti o inserisci il suo codice IATA.`);
+    }
+  }
+  if (!p.origins.some(o => p.destinations.some(d => o !== d))) {
+    return invalidField('destinations', 'Scegli aeroporti di partenza e destinazione diversi.');
+  }
+  const currentDay = iso(new Date());
+  if (!p.start || (!manual && p.start < currentDay)) return invalidField('start', 'Scegli una data di partenza da oggi in poi.');
+  if (!p.end || p.end < p.start || p.end < currentDay) return invalidField('end', 'Scegli una data finale uguale o successiva alla partenza e a oggi.');
+  if (!manual && Date.parse(p.end) - Date.parse(p.start) >= 366 * 86400000) {
+    return invalidField('end', 'Riduci la finestra a un massimo di 366 giorni.');
+  }
+  if (p.roundtrip) {
+    for (const id of ['min', 'max']) {
+      if (!Number.isInteger(p[id]) || p[id] < 1 || p[id] > 90) return invalidField(id, 'Scegli un soggiorno da 1 a 90 notti.');
+    }
+    if (p.min > p.max) return invalidField('max', 'Il massimo di notti deve essere almeno pari al minimo.');
+  }
+  if (!manual && p.max_price != null && (!/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(p.max_price)
+      || !Number.isFinite(Number(p.max_price)) || Number(p.max_price) <= 0)) {
+    return invalidField('budget', 'Inserisci un budget in euro maggiore di zero con al massimo due decimali.');
+  }
+  return true;
+}
 
 $('swap').onclick = () => {
   const a = $('origins').value;
   $('origins').value = $('destinations').value;
   $('destinations').value = a;
+  ROUTE_FIELDS.forEach(updateRoutePreview);
+  criteriaChanged();
   airportMap?.swapAreas();
 };
 
 function syncPresets() {
+  $('end').min = $('start').value >= $('start').min ? $('start').value : $('start').min;
   const days = (Date.parse($('end').value) - Date.parse($('start').value)) / 86400000 + 1;
   for (const button of document.querySelectorAll('[data-days]')) {
     const active = Number(button.dataset.days) === days;
@@ -127,27 +211,30 @@ function syncPresets() {
   }
 }
 
-$('start').onchange = $('end').onchange = syncPresets;
+$('start').onchange = () => {
+  if ($('start').value && $('end').value < $('start').value) $('end').value = $('start').value;
+  syncPresets();
+};
+$('end').onchange = syncPresets;
+
+for (const id of ['start', 'end', 'min', 'max', 'budget']) $(id).oninput = criteriaChanged;
 
 for (const b of document.querySelectorAll('[data-days]')) {
   b.onclick = () => {
-    const d = new Date($('start').value + 'T12:00:00');
-    if (Number.isNaN(+d)) return;
-    d.setDate(d.getDate() + Number(b.dataset.days) - 1);
-    $('end').value = iso(d);
+    const start = $('start').value;
+    if (!start) return invalidField('start', 'Scegli la prima data di partenza.');
+    $('end').value = addDays(start, Number(b.dataset.days) - 1);
     syncPresets();
-    formError();
-    estimate().catch(formError);
+    refreshEstimateAfterChange();
   };
 }
 
-let estimateSeq = 0;
-
-async function estimate(explicitParams) {
-  const payload = explicitParams ? structuredCloneIfPossible(explicitParams) : params();
+async function estimate(payload, required = false) {
   const seq = ++estimateSeq;
-  const e = await api('estimate', payload);
-  if (seq === estimateSeq) {
+  $('estimateText').textContent = 'Calcolo della stima…';
+  try {
+    const e = await api('estimate', payload);
+    if (seq !== estimateSeq) return;
     const fastHint =
       e.fast_tasks && e.fast_tasks < e.tasks
         ? ' (' + e.fast_tasks.toLocaleString('it-IT') + ' con Ricerca rapida)'
@@ -160,59 +247,118 @@ async function estimate(explicitParams) {
           ')'
         : '';
     $('estimateText').textContent =
-      e.tasks.toLocaleString('it-IT') +
+      number.format(e.tasks) +
       ' richieste · ' +
-      e.cached +
+      number.format(e.cached) +
       ' in cache · minimo ' +
       duration(e.minimum_seconds) +
       ' (limite interno) + risposta della fonte' +
       fastHint +
       pauseHint;
+  } catch (error) {
+    if (seq === estimateSeq) $('estimateText').textContent = ESTIMATE_IDLE;
+    if (required) throw error;
+    if (seq === estimateSeq) formError(error);
   }
-  return e;
 }
 
-function structuredCloneIfPossible(value) {
-  return JSON.parse(JSON.stringify(value));
+function refreshEstimateAfterChange() {
+  const usedEstimate = $('estimateText').textContent !== ESTIMATE_IDLE;
+  criteriaChanged();
+  if (usedEstimate && validateTrip(params())) return estimate(params());
 }
 
 $('estimate').onclick = () => {
-  formError();
-  return estimate().catch(formError);
+  clearFieldError();
+  const p = params();
+  if (validateTrip(p)) return estimate(p);
 };
 
 for (const id of ['splitOnly', 'alternate', 'openjaw']) {
-  $(id).onchange = () => {
-    formError();
-    estimate().catch(formError);
-  };
+  $(id).onchange = refreshEstimateAfterChange;
 }
 
-function segments(x) {
-  if (!x.segments?.length) return '';
-  const a = x.segments[0];
-  const b = x.segments.at(-1);
-  const tm = t => t.map(v => String(v).padStart(2, '0')).join(':');
-  return `${tm(a.departure.time)} → ${tm(b.arrival.time)} · ${x.stops === 0 ? 'diretto' : x.stops + ' scali'} · arrivo ${date(b.arrival.date.join('-'))}`;
+const icon = name => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+const partsOf = offer => offer.kind === 'split' ? offer.parts : [offer];
+const clockTime = value => Array.isArray(value) ? value.slice(0, 2).map(n => String(n).padStart(2, '0')).join(':') : '';
+const segmentDay = value => Array.isArray(value) ? value.map(n => String(n).padStart(2, '0')).join('-') : value;
+
+function offerKey(offer) {
+  return JSON.stringify([offer.kind, offer.date, offer.return_date, partsOf(offer).map(part => [
+    part.origin, part.destination, part.segments?.map(({ from_airport, to_airport, departure, arrival }) => [
+      from_airport?.code, to_airport?.code, departure, arrival,
+    ]),
+  ])]);
 }
 
-function card(x) {
-  const split = x.kind === 'split';
-  const rt = x.kind === 'roundtrip';
-  const label = split ? 'Due biglietti separati' : rt ? 'A/R da · ritorno da scegliere' : 'Sola andata';
-  const parts = split ? x.parts : [x];
-  const links = parts
-    .map(
-      (p, i) =>
-        `<a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${split ? (i === 0 ? 'Apri andata' : 'Apri ritorno') : 'Verifica su Google Flights'} ↗</a>`
-    )
-    .join('');
-  return `<article class="offer"><div><span class="badge">${label}</span><div class="route">${esc(x.origin)} → ${esc(x.destination)}</div><p>${date(x.date)}${x.return_date ? ' — ' + date(x.return_date) : ''} · ${esc(x.airlines.join(', '))}</p>${parts
-    .map(
-      (p, i) =>
-        `<p>${split ? (i === 0 ? 'Andata' : 'Ritorno') + ': ' + esc(p.origin) + ' → ' + esc(p.destination) + ' · ' : ''}${esc(segments(p))}</p>`
-    )
-    .join('')}${rt ? '<p>Prezzo A/R mostrato dalla fonte per questa andata; orario e volo di ritorno da selezionare.</p>' : ''}${split ? '<p>Due acquisti distinti. Trasferimenti tra aeroporti ed extra esclusi.</p>' : ''}<p>Rilevato ${new Date(x.found_at).toLocaleString('it-IT')} · bagagli da verificare</p></div><div><div class="price">${rt ? 'da ' : ''}${money(x.price)}<small>${rt ? 'quotazione A/R' : 'totale per 1 adulto'}</small></div><div class="links">${links}</div></div></article>`;
+function renderLeg(leg, label) {
+  const first = leg.segments?.[0];
+  const last = leg.segments?.at(-1);
+  const departure = clockTime(first?.departure?.time);
+  const arrival = clockTime(last?.arrival?.time);
+  const arrivalDay = segmentDay(last?.arrival?.date);
+  const arrivalDate = arrivalDay && arrivalDay !== leg.date ? ' · ' + date(arrivalDay) : '';
+  const stops = leg.stops ?? (leg.segments?.length ? leg.segments.length - 1 : null);
+  const description = stops === 0 ? 'Diretto' : stops === 1 ? '1 scalo' : stops == null ? '' : stops + ' scali';
+  return `<div class="offer-leg">
+    <div class="leg-point"><strong>${esc(departure || leg.origin)}</strong><small>${departure ? esc(leg.origin) : ''}</small></div>
+    <div class="leg-mid">${esc([label, description].filter(Boolean).join(' · '))}${icon('arrow')}</div>
+    <div class="leg-point"><strong>${esc(arrival || leg.destination)}</strong><small>${arrival ? esc(leg.destination + arrivalDate) : ''}</small></div>
+  </div>`;
+}
+
+function renderSegment(segment) {
+  const from = segment.from_airport;
+  const to = segment.to_airport;
+  const depart = segment.departure;
+  const arrive = segment.arrival;
+  return `<li>${esc([from?.name || from?.code, clockTime(depart?.time), date(segmentDay(depart?.date))].filter(Boolean).join(' '))}
+    → ${esc([to?.name || to?.code, clockTime(arrive?.time), date(segmentDay(arrive?.date))].filter(Boolean).join(' '))}</li>`;
+}
+
+function card(offer) {
+  const split = offer.kind === 'split';
+  const rt = offer.kind === 'roundtrip';
+  const label = split ? 'Due biglietti separati' : rt ? 'A/R · ritorno da scegliere' : 'Sola andata';
+  const parts = partsOf(offer);
+  const directions = ['Andata', 'Ritorno'];
+  const links = parts.map((part, i) => {
+    if (!/^https:\/\/www\.google\.com\/travel\/flights(?:[/?#]|$)/i.test(part.url)) return '';
+    const text = split ? 'Apri ' + directions[i].toLowerCase() : 'Verifica su Google Flights';
+    return `<a href="${esc(part.url)}" data-leg="${i}" target="_blank" rel="noopener noreferrer">${text} ${icon('external')}</a>`;
+  }).join('');
+  const segments = parts.flatMap(part => part.segments ?? []);
+  const recordedAt = new Date(offer.found_at);
+  const help = rt ? 'Scegli il volo di ritorno su Google Flights.' : split ? 'Servono due acquisti. I trasferimenti via terra sono a tuo carico.' : '';
+  const details = `<details class="offer-details">
+    <summary>Dettagli del volo</summary>
+    ${help ? `<p>${help}</p>` : ''}
+    ${segments.length ? `<ul>${segments.map(renderSegment).join('')}</ul>` : '<p>Orari non disponibili.</p>'}
+    ${Number.isNaN(+recordedAt) ? '' : `<p>Prezzo rilevato il ${esc(recordedAt.toLocaleString('it-IT'))}</p>`}
+  </details>`;
+  return `<article class="offer${split ? ' offer-split' : ''}" data-offer-key="${esc(offerKey(offer))}">
+    <div class="offer-main">
+      <div>
+        <div class="offer-context"><span class="badge">${label}</span><span>${esc(dateRange(offer.date, offer.return_date))}</span></div>
+        <p class="offer-airlines">${esc((offer.airlines ?? []).join(', ') || 'Compagnia da verificare')}</p>
+      </div>
+      <div class="offer-legs">${parts.map((part, i) => renderLeg(part, split ? directions[i] : '')).join('')}</div>
+      ${details}
+    </div>
+    <div class="offer-buy">
+      <div class="price">${rt ? '<span class="from">da</span> ' : ''}${money(offer.price)}<small>Totale per 1 adulto</small></div>
+      ${links ? `<div class="links">${links}</div>` : ''}
+    </div>
+  </article>`;
+}
+
+function emptyResults(title, description, edit = false) {
+  return `<div class="empty">
+    <span class="empty-icon">${icon('plane')}</span>
+    <h3>${title}</h3>
+    <p>${description}</p>
+    ${edit ? '<a href="#ricerca" class="text-btn">Modifica ricerca</a>' : ''}
+  </div>`;
 }
 
 let externalSearchId;
@@ -226,23 +372,30 @@ function updateExternalLinks() {
   const nights = Number($('externalNights').value);
   const links = $('externalLinks');
   links.innerHTML = '';
+  setText('externalHint', '');
   if (!p || origin === destination || !p.origins.includes(origin) || !p.destinations.includes(destination)
-      || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day < $('externalDate').min || day > p.end) return;
+      || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day < $('externalDate').min || day > p.end) {
+    setText('externalHint', 'Scegli aeroporti diversi e una data nella finestra di partenza.');
+    return;
+  }
   let returning = '';
   const backFrom = p.openjaw ? $('externalBackFrom').value : destination;
   const backTo = p.alternate ? $('externalBackTo').value : origin;
   if (p.roundtrip !== false) {
-    if (!Number.isInteger(nights) || nights < p.min || nights > p.max) return;
-    if (backFrom === backTo || !p.destinations.includes(backFrom) || !p.origins.includes(backTo)) return;
-    const d = new Date(day + 'T12:00:00');
-    if (Number.isNaN(d.getTime())) return;
-    d.setDate(d.getDate() + nights);
-    returning = iso(d);
+    if (!Number.isInteger(nights) || nights < p.min || nights > p.max) {
+      setText('externalHint', `Scegli un soggiorno da ${p.min} a ${p.max} notti.`);
+      return;
+    }
+    if (backFrom === backTo || !p.destinations.includes(backFrom) || !p.origins.includes(backTo)) {
+      setText('externalHint', 'Scegli aeroporti di ritorno diversi.');
+      return;
+    }
+    returning = addDays(day, nights);
   }
   const link = (a, b, departure, back, label) => {
     const dates = back ? `${departure}/${back}` : departure;
     const href = `https://www.kayak.it/flights/${encodeURIComponent(a)}-${encodeURIComponent(b)}/${dates}/1adults?sort=price_a`;
-    return `<a href="${href}" target="_blank" rel="noopener noreferrer">${label} ↗</a>`;
+    return `<a href="${href}" target="_blank" rel="noopener noreferrer">${label} ${icon('external')}</a>`;
   };
   links.innerHTML = returning && (p.split_only || backFrom !== destination || backTo !== origin)
     ? link(origin, destination, day, '', 'Apri andata') + link(backFrom, backTo, returning, '', 'Apri ritorno')
@@ -287,22 +440,11 @@ function fillExternalSearch(p) {
 
 $('searchExternal').onclick = () => {
   const p = params();
-  formError();
-  if (![...p.origins, ...p.destinations].every(code => /^[A-Z]{3}$/.test(code))
-      || !p.origins.some(o => p.destinations.some(d => o !== d))) {
-    formError(new Error('Seleziona aeroporti di partenza e arrivo diversi.'));
-    return;
-  }
-  if (!p.start || !p.end || p.end < p.start || p.end < iso(new Date())) {
-    formError(new Error('Controlla le date di partenza.'));
-    return;
-  }
-  if (p.roundtrip && (!Number.isInteger(p.min) || !Number.isInteger(p.max) || p.min < 1 || p.max > 90 || p.min > p.max)) {
-    formError(new Error('Scegli un soggiorno da 1 a 90 notti.'));
-    return;
-  }
+  clearFieldError();
+  if (!validateTrip(p, true)) return;
   externalSearchId = null;
   fillExternalSearch(p);
+  $('externalOrigin').focus({ preventScroll: true });
   $('externalSearch').scrollIntoView({ block: 'center' });
 };
 
@@ -327,6 +469,69 @@ let pollFailed = false;
 let lastRender = '';
 let lastRenderedView = '';
 let lastRenderedRevision = -1;
+const pendingActions = new Set();
+
+function selectJob(id) {
+  job = id;
+  storeJob(id);
+  page = 1;
+  externalSearchId = undefined;
+  $('externalSearch').hidden = true;
+  lastStatus = null;
+  lastInFlight = 0;
+  lastSourceWait = 0;
+  pollFailed = false;
+  lastRender = lastRenderedView = '';
+  lastRenderedRevision = -1;
+  $('searchProgress').hidden = $('resultsToolbar').hidden = $('resultsTrip').hidden = $('pagination').hidden = true;
+  err();
+  setText('coverage', '');
+}
+
+function syncActions(status) {
+  const pending = pendingActions.has(job);
+  $('cancel').hidden = status !== 'running';
+  $('resume').hidden = !status || status === 'running' || status === 'complete';
+  $('cancel').disabled = $('cancel').hidden || pending;
+  $('resume').disabled = $('resume').hidden || pending;
+}
+
+function updateResults(j, viewKey, viewDirect) {
+  // Progress-only revisions must leave offer controls and links in place.
+  const renderKey = JSON.stringify([viewKey, j.results, j.results.length ? null : j.status]);
+  if (renderKey === lastRender) return;
+  lastRender = renderKey;
+  const list = $('results');
+  if (!j.results.length) {
+    if (j.status === 'running') {
+      list.innerHTML = emptyResults('Ricerca in corso', 'Le offerte vengono mostrate man mano che arrivano.');
+    } else if (j.status !== 'complete') {
+      list.innerHTML = emptyResults('Avanzamento salvato', 'Scegli Riprendi per verificare le richieste rimanenti.');
+    } else if (viewDirect) {
+      list.innerHTML = emptyResults('Nessun volo diretto verificato', 'Disattiva il filtro per vedere tutte le offerte disponibili.');
+    } else if (j.parameters?.max_price != null) {
+      list.innerHTML = emptyResults('Nessuna offerta entro il budget', 'Modifica il prezzo massimo per ampliare la ricerca.', true);
+    } else {
+      list.innerHTML = emptyResults('Nessuna offerta trovata', 'Prova a cambiare le date o aggiungi altri aeroporti.', true);
+    }
+    return;
+  }
+
+  const cards = [...list.querySelectorAll('.offer')];
+  const expanded = new Set(cards.filter(card => card.querySelector('details').open).map(card => card.dataset.offerKey));
+  const active = document.activeElement;
+  const focusedKey = active?.closest('.offer')?.dataset.offerKey;
+  list.innerHTML = j.results.map(card).join('');
+  if (!expanded.size && !focusedKey) return;
+  for (const offer of list.querySelectorAll('.offer')) {
+    const key = offer.dataset.offerKey;
+    if (expanded.has(key)) offer.querySelector('details').open = true;
+    if (key === focusedKey) {
+      const control = active.matches('summary') ? 'summary' : `a[data-leg="${active.dataset.leg}"]`;
+      offer.querySelector(control)?.focus({ preventScroll: true });
+    }
+  }
+}
 
 function applyJobView(j, viewId, viewPage, viewDirect) {
   const viewKey = JSON.stringify([viewId, viewPage, viewDirect]);
@@ -346,18 +551,7 @@ function applyJobView(j, viewId, viewPage, viewDirect) {
     : j.status === 'blocked' && waitSec > 0
       ? (states[j.status] || j.status) + ' · attesa ' + duration(waitSec) + ' (' + waitKind + ')'
       : states[j.status] || j.status;
-  $('status').textContent =
-    statusLabel +
-    ' · ' +
-    j.done +
-    '/' +
-    j.total_tasks +
-    ' richieste · ' +
-    j.cached +
-    ' in cache · ' +
-    j.total_results +
-    ' offerte' +
-    inFlightNote;
+  setText('status', `${statusLabel} · ${number.format(j.done)}/${number.format(j.total_tasks)} richieste${inFlightNote}`);
 
   const statusChanged = lastStatus !== null && lastStatus !== j.status;
   lastStatus = j.status;
@@ -365,14 +559,21 @@ function applyJobView(j, viewId, viewPage, viewDirect) {
   lastSourceWait = waitSec;
   pollFailed = false;
 
-  $('bestPrice').textContent = j.best_price == null ? '—' : money(j.best_price);
-  $('offerCount').textContent = j.total_results.toLocaleString('it-IT');
+  $('searchProgress').hidden = $('resultsToolbar').hidden = false;
+  $('searchProgress').dataset.state = j.status;
+  setText('bestPrice', j.best_price == null ? '—' : money(j.best_price));
+  setText('offerCount', number.format(j.total_results));
+  const p = j.parameters;
+  $('resultsTrip').hidden = !p?.origins?.length || !p?.destinations?.length;
+  if (!$('resultsTrip').hidden) {
+    setText('resultsTrip', [routeSummary(p), dateRange(p.start, p.end)].filter(Boolean).join(' · '));
+  }
   const budget = j.parameters?.max_price;
-  $('resultsFilter').textContent = budget == null
+  setText('resultsFilter', budget == null
     ? 'In ordine di prezzo'
-    : 'In ordine di prezzo · Budget massimo ' + money(budget);
-  $('completion').textContent = Math.round((j.done / (j.total_tasks || 1)) * 100) + '%';
-  $('eta').textContent =
+    : 'In ordine di prezzo · Budget massimo ' + money(budget));
+  setText('completion', Math.round((j.done / (j.total_tasks || 1)) * 100) + '%');
+  setText('eta',
     j.status === 'complete'
       ? 'Completata'
       : j.status === 'running'
@@ -381,8 +582,8 @@ function applyJobView(j, viewId, viewPage, viewDirect) {
           ? 'In chiusura'
           : waitSec > 0
             ? 'Attesa ' + duration(waitSec)
-            : 'In pausa';
-  $('error').textContent = j.error || (j.status === 'blocked' ? j.block_reason || '' : '');
+            : 'In pausa');
+  setText('error', j.error || (j.status === 'blocked' ? j.block_reason || '' : ''));
 
   const hasBreakdown =
     j.verified_tasks != null ||
@@ -392,6 +593,7 @@ function applyJobView(j, viewId, viewPage, viewDirect) {
     j.http_requests != null ||
     j.block_code != null ||
     waitSec > 0;
+  $('diagnostics').hidden = !hasBreakdown;
   if (hasBreakdown) {
     const verified = Number(j.verified_tasks ?? j.done ?? 0);
     const superfluous = Number(j.superfluous_tasks ?? 0);
@@ -417,43 +619,29 @@ function applyJobView(j, viewId, viewPage, viewDirect) {
           : `Pausa interna: ${duration(waitSec)}`
       );
     }
-    if (j.partial_results && j.status !== 'complete') {
-      parts.push('Risultati parziali salvati: Riprendi verifica solo le chiavi rimaste');
+    if (j.partial_results && j.status !== 'complete' && j.status !== 'running') {
+      parts.push('Risultati parziali salvati. Riprendi verifica solo le chiavi rimaste.');
     }
-    $('taskDetails').textContent = parts.join(' · ');
+    setText('taskDetails', parts.join(' · '));
   } else {
     $('taskDetails').textContent = '';
   }
 
-  $('coverage').textContent = j.partial_coverage
+  setText('coverage', j.partial_coverage
     ? j.partial_coverage_reason ||
       `Copertura parziale: escluse ${j.uncertain_excluded || 0} combinazioni con ordine temporale incerto.`
-    : '';
+    : '');
   $('progress').max = j.total_tasks || 1;
   $('progress').value = j.done;
-  $('cancel').disabled = j.status !== 'running';
-  $('resume').disabled = ['running', 'complete'].includes(j.status);
+  syncActions(j.status);
   showExternalSearch(j);
 
-  const renderKey = JSON.stringify([viewId, rev, j.done, j.status, viewPage, viewDirect, j.total_results]);
-  if (renderKey !== lastRender) {
-    lastRender = renderKey;
-    const emptyMessage = j.status === 'running'
-      ? 'Ricerca delle offerte in corso'
-      : j.status === 'blocked'
-        ? 'Avanzamento salvato. Scegli Riprendi per continuare dalle richieste rimanenti.'
-        : budget == null
-          ? 'Nessuna offerta trovata'
-          : 'Nessuna offerta entro il budget';
-    $('results').innerHTML = j.results.length
-      ? j.results.map(card).join('')
-      : `<div class="empty"><p>${emptyMessage}</p></div>`;
-  }
+  updateResults(j, viewKey, viewDirect);
 
   const pageSize = j.page_size ?? PAGE_SIZE;
   $('prev').disabled = viewPage <= 1;
   $('next').disabled = viewPage * pageSize >= j.total_results;
-  $('pageText').textContent = j.total_results ? 'Pagina ' + viewPage + ' di ' + Math.ceil(j.total_results / pageSize) : '';
+  setText('pageText', j.total_results ? 'Pagina ' + viewPage + ' di ' + Math.ceil(j.total_results / pageSize) : '');
   $('pagination').hidden = j.total_results <= pageSize;
 
   if (statusChanged) {
@@ -475,6 +663,7 @@ async function poll(options = {}) {
 
   const seq = ++pollSeq;
   activePollKey = requestKey;
+  if (!options.fromTimer) $('results').setAttribute('aria-busy', 'true');
   try {
     const j = await api('searches/' + id + '?page=' + requestedPage + '&direct=' + requestedDirect);
     if (seq !== pollSeq || id !== job || requestedPage !== page || requestedDirect !== $('direct').checked) {
@@ -485,45 +674,50 @@ async function poll(options = {}) {
       page = maxPage;
       return poll();
     }
+    if (restoreCriteria && j.parameters?.start) loadCriteria(j.parameters);
     applyJobView(j, id, requestedPage, requestedDirect);
   } catch (e) {
     if (seq !== pollSeq || id !== job) {
       return;
     }
-    // Retry automatically on transient failures, but stop retrying if the job no longer exists (404).
-    pollFailed = e?.status !== 404;
-    err(e);
+    if (e?.status === 404) {
+      selectJob(null);
+      $('results').innerHTML = emptyResults('Ricerca non disponibile', 'Apri una ricerca recente o avviane una nuova.', true);
+      history();
+    } else {
+      pollFailed = true;
+      err(e);
+    }
   } finally {
     if (seq === pollSeq) {
       activePollKey = null;
+      $('results').removeAttribute('aria-busy');
     }
   }
 }
 
-$('search').onclick = async () => {
+function jumpToResults() {
+  $('results-title').focus({ preventScroll: true });
+  $('offerte').scrollIntoView({ block: 'start' });
+}
+
+$('searchForm').onsubmit = async event => {
+  event.preventDefault();
+  if ($('search').disabled) return;
+  clearFieldError();
   const frozen = params();
+  if (!validateTrip(frozen)) return;
+  restoreCriteria = false;
   try {
     $('search').disabled = true;
     $('searchLabel').textContent = 'Preparazione ricerca…';
-    formError();
-    $('error').textContent = '';
-    await estimate(frozen);
+    await estimate(frozen, true);
     const j = await api('searches', frozen);
-    job = j.id;
-    externalSearchId = undefined;
-    page = 1;
-    lastStatus = null;
-    lastInFlight = Number(j.in_flight || 0);
-    lastRenderedView = '';
-    lastRenderedRevision = -1;
-    lastRender = '';
-    localStorage.setItem('flight-job', job);
-    if (!$('direct').checked) {
-      applyJobView(j, j.id, 1, false);
-    }
-    await poll();
-    await history();
-    $('offerte').scrollIntoView({ block: 'start' });
+    selectJob(j.id);
+    if (!$('direct').checked) applyJobView(j, j.id, 1, false);
+    else $('results').innerHTML = emptyResults('Caricamento delle offerte', 'Aggiornamento delle offerte con il filtro attivo.');
+    jumpToResults();
+    await Promise.all([poll(), history()]);
   } catch (e) {
     formError(e);
   } finally {
@@ -535,7 +729,9 @@ $('search').onclick = async () => {
 for (const action of ['cancel', 'resume']) {
   $(action).onclick = async () => {
     const targetJob = job;
-    if (!targetJob) return;
+    if (!targetJob || pendingActions.has(targetJob)) return;
+    pendingActions.add(targetJob);
+    syncActions(lastStatus);
     try {
       const updated = await api('searches/' + targetJob + '/' + action, {});
       if (targetJob !== job) {
@@ -548,12 +744,16 @@ for (const action of ['cancel', 'resume']) {
         lastStatus = updated.status;
         lastInFlight = Number(updated.in_flight || 0);
       }
-      await history();
       if (page !== 1 || $('direct').checked || updated.status === 'running' || (updated.in_flight || 0) > 0) {
-        await poll();
+        await Promise.all([poll(), history()]);
+      } else {
+        await history();
       }
     } catch (e) {
-      err(e);
+      if (targetJob === job) err(e);
+    } finally {
+      pendingActions.delete(targetJob);
+      if (targetJob === job) syncActions(lastStatus);
     }
   };
 }
@@ -562,12 +762,14 @@ $('prev').onclick = () => {
   if (page > 1) {
     page--;
     poll();
+    $('resultsToolbar').scrollIntoView({ block: 'start' });
   }
 };
 
 $('next').onclick = () => {
   page++;
   poll();
+  $('resultsToolbar').scrollIntoView({ block: 'start' });
 };
 
 $('direct').onchange = () => {
@@ -587,65 +789,72 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-poll();
-
 let historySeq = 0;
+let historyKey = '';
+
+function routeSummary(p) {
+  return p.origins.join(', ') + ' → ' + p.destinations.join(', ');
+}
+
+function loadCriteria(p) {
+  for (const id of ROUTE_FIELDS) {
+    if (Array.isArray(p[id])) $(id).value = p[id].join(', ');
+    airportFields[id].close();
+    updateRoutePreview(id);
+  }
+  $('start').value = p.start;
+  $('end').value = p.end || p.start;
+  $('min').value = p.min ?? 3;
+  $('max').value = p.max ?? 7;
+  for (const id of ['alternate', 'openjaw']) $(id).checked = Boolean(p[id]);
+  $('splitOnly').checked = Boolean(p.split_only);
+  $('budget').value = p.max_price == null ? '' : String(p.max_price).replace('.', ',');
+  criteriaChanged();
+  mode(p.roundtrip !== false);
+  syncPresets();
+  airportMap?.clearAreas();
+}
+
+$('historyToggle').onclick = () => {
+  const panel = $('historyPanel');
+  panel.hidden = !panel.hidden;
+  $('historyToggle').setAttribute('aria-expanded', String(!panel.hidden));
+};
 
 async function history() {
   const seq = ++historySeq;
   try {
     const rows = await api('searches');
     if (seq !== historySeq) return;
+    setText('historyMessage', rows.length ? '' : 'Nessuna ricerca recente.');
+    const key = JSON.stringify([job, rows]);
+    if (key === historyKey) return;
+    historyKey = key;
     $('history').replaceChildren(
       ...rows.map(j => {
+        const p = j.parameters;
         const b = document.createElement('button');
-        b.className = 'text-btn';
-        const priceNote = j.parameters.max_price == null ? '' : ' · Fino a ' + money(j.parameters.max_price);
-        b.textContent =
-          j.parameters.origins.join(', ') +
-          ' → ' +
-          j.parameters.destinations.join(', ') +
-          ' · ' +
-          date(j.parameters.start) +
-          ' · ' +
-          (states[j.status] || j.status) + priceNote;
+        b.type = 'button';
+        b.className = 'history-row';
+        if (j.id === job) b.setAttribute('aria-current', 'true');
+        const budget = p.max_price == null ? '' : 'Fino a ' + money(p.max_price);
+        const info = [dateRange(p.start, p.end), states[j.status] || j.status, budget].filter(Boolean).join(' · ');
+        b.innerHTML = `<strong>${esc(routeSummary(p))}</strong><small>${esc(info)}</small>`;
         b.onclick = () => {
-          job = j.id;
-          externalSearchId = undefined;
-          page = 1;
-          lastStatus = null;
-          lastInFlight = 0;
-          lastRenderedView = '';
-          lastRenderedRevision = -1;
-          lastRender = '';
-          localStorage.setItem('flight-job', job);
-          const p = j.parameters;
-          for (const k of ['origins', 'destinations']) {
-            if (Array.isArray(p[k])) $(k).value = p[k].join(', ');
-          }
-          for (const k of ['start', 'end', 'min', 'max']) {
-            if (p[k] != null) $(k).value = p[k];
-          }
-          for (const k of ['alternate', 'openjaw']) {
-            if (p[k] != null) $(k).checked = Boolean(p[k]);
-          }
-          $('splitOnly').checked = Boolean(p.split_only);
-          $('budget').value = p.max_price == null ? '' : String(p.max_price).replace('.', ',');
-          formError();
-          mode(p.roundtrip);
-          syncPresets();
-          airportMap?.clearAreas();
-          poll();
+          selectJob(j.id);
+          loadCriteria(p);
+          $('results').innerHTML = emptyResults('Caricamento delle offerte', 'Apertura della ricerca salvata.');
+          $('historyToggle').onclick();
+          jumpToResults();
+          return Promise.all([poll(), history()]);
         };
         return b;
       })
     );
   } catch (e) {
-    if (seq === historySeq) err(e);
+    if (seq === historySeq) setText('historyMessage', 'Cronologia temporaneamente non disponibile.');
   }
 }
-
-history();
 
 const airportAliases = {
   BRU: 'Bruxelles', BUD: 'Budapest', BVA: 'Parigi', CDG: 'Parigi', CPH: 'Copenaghen',
@@ -655,7 +864,19 @@ const airportAliases = {
   CIA: 'Roma', STN: 'Londra', SEN: 'Londra', VIE: 'Vienna', WAW: 'Varsavia', ZRH: 'Zurigo',
   CGN: 'Colonia', DUB: 'Dublino', GVA: 'Ginevra', HEL: 'Helsinki', PRG: 'Praga', TIA: 'Tirana',
   ATH: 'Atene', FLR: 'Firenze', JFK: 'Nuova York', EWR: 'New York', BCN: 'Barcellona',
+  VCE: 'Venezia', TSF: 'Treviso',
 };
+
+function updateRoutePreview(id) {
+  const preview = $(id + 'Cities');
+  const cities = [...new Set(routeCodes(id).map(code => {
+    const airport = airportByCode.get(code);
+    return airportAliases[code] || airport?.city || airport?.name;
+  }).filter(Boolean))];
+  const label = cities.join(', ');
+  preview.hidden = !label;
+  preview.textContent = preview.title = label;
+}
 
 const searchable = value => String(value ?? '').normalize('NFD')
   .replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -709,9 +930,11 @@ function bindAirportField(id) {
     const { start, end } = token();
     const prefix = input.value.slice(0, start);
     const suffix = input.value.slice(end);
-    $(id).value = [...new Set((prefix + airport.iata + suffix).split(',')
+    input.value = [...new Set((prefix + airport.iata + suffix).split(',')
       .map(value => value.trim()).filter(Boolean))].join(', ');
     close();
+    criteriaChanged();
+    updateRoutePreview(id);
     airportMap?.refreshRoutes();
   }
 
@@ -725,8 +948,10 @@ function bindAirportField(id) {
 
   function show() {
     const { start, end } = token();
+    const query = input.value.slice(start, end).trim();
+    if (airportByCode.has(query.toUpperCase())) return close();
     const others = (input.value.slice(0, start) + ',' + input.value.slice(end)).split(',');
-    matches = airportMatches(input.value.slice(start, end), new Set(others.map(code => code.trim().toUpperCase())));
+    matches = airportMatches(query, new Set(others.map(code => code.trim().toUpperCase())));
     if (!matches.length) return close();
 
     active = -1;
@@ -747,6 +972,8 @@ function bindAirportField(id) {
   }
 
   input.oninput = () => {
+    criteriaChanged();
+    updateRoutePreview(id);
     airportMap?.refreshRoutes();
     show();
   };
@@ -775,18 +1002,25 @@ function bindAirportField(id) {
 }
 
 const airportFields = Object.fromEntries(ROUTE_FIELDS.map(id => [id, bindAirportField(id)]));
+ROUTE_FIELDS.forEach(updateRoutePreview);
+poll();
+history();
 
-if (window.L) {
+if (window.L && typeof createAirportMap === 'function') {
   airportMap = createAirportMap({
     airports: airportByCode,
     getCodes: routeCodes,
     setCodes(id, codes) {
       $(id).value = codes.join(', ');
       airportFields[id].close();
+      criteriaChanged();
+      updateRoutePreview(id);
     },
   });
 } else {
   $('map').textContent = 'Mappa non disponibile';
+  for (const id of ['browseTool', 'circleTool', 'polygonTool', 'side']) $(id).disabled = true;
+  $('mapHint').textContent = 'Puoi scegliere gli aeroporti nei campi di ricerca.';
 }
 
 api('airports')
@@ -798,7 +1032,9 @@ api('airports')
       const name = searchable(airport.name);
       return { airport, code: airport.iata.toLowerCase(), city, alias, name, terms: `${city} ${alias} ${name}`.split(' ') };
     });
-    $('catalog').textContent = rows.length.toLocaleString('it-IT') + ' aeroporti nel catalogo OurAirports';
+    const count = new Intl.NumberFormat('it-IT', { useGrouping: 'always' }).format(rows.length);
+    $('catalog').textContent = count + ' aeroporti nel catalogo';
+    ROUTE_FIELDS.forEach(updateRoutePreview);
     if (airportFields[document.activeElement?.id]) {
       airportFields[document.activeElement.id].show();
     }

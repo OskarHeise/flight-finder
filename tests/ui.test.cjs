@@ -31,8 +31,11 @@ function setup(customFetch, initialStorage = {}) {
       dataset: {},
       children: [],
       classList: { toggle() {} },
-      setAttribute() {},
-      removeAttribute() {},
+      attributes: {},
+      setAttribute(name, value) { this.attributes[name] = String(value); },
+      removeAttribute(name) { delete this.attributes[name]; },
+      focus() { this.focused = true; },
+      querySelectorAll() { return []; },
       replaceChildren(...nodes) {
         this.children = nodes;
       },
@@ -54,7 +57,8 @@ function setup(customFetch, initialStorage = {}) {
   })) {
     elements.get(id).value = value;
   }
-  const presets = [7, 30, 90].map(n => Object.assign(element(), { dataset: { days: String(n) } }));
+  const presets = [...html.matchAll(/data-days="(\d+)"/g)]
+    .map(([, days]) => Object.assign(element(), { dataset: { days } }));
   let job = null;
   const intervals = [];
   const listeners = {};
@@ -137,8 +141,22 @@ test('initial date range covers seven days and airport controls swap', () => {
 
 test('30-day shortcut sets an inclusive departure window', () => {
   const { elements: e, presets } = setup();
-  presets[1].onclick();
+  presets.find(button => button.dataset.days === '30').onclick();
   assert.equal((new Date(e.get('end').value) - new Date(e.get('start').value)) / 86400000, 29);
+});
+
+test('invalid airport text prevents a search and moves focus to the field', async () => {
+  const requests = [];
+  const { elements: e } = setup(async (url, options) => {
+    requests.push([url, options?.method]);
+    return { ok: true, status: 200, json: async () => [] };
+  });
+  e.get('destinations').value = 'Barcellona';
+  await e.get('searchForm').onsubmit({ preventDefault() {} });
+  assert.equal(e.get('destinations').attributes['aria-invalid'], 'true');
+  assert.equal(e.get('destinations').focused, true);
+  assert.match(e.get('formError').textContent, /codice IATA/);
+  assert.equal(requests.some(([, method]) => method === 'POST'), false);
 });
 
 test('polygon selection includes its boundary and excludes points in a concave cutout', () => {
@@ -154,7 +172,7 @@ test('polygon selection includes its boundary and excludes points in a concave c
 
 test('search restores button and presents completed metrics', async () => {
   const { elements: e } = setup();
-  await e.get('search').onclick();
+  await e.get('searchForm').onsubmit({ preventDefault() {} });
   assert.equal(e.get('search').disabled, false);
   assert.equal(e.get('completion').textContent, '100%');
   assert.equal(e.get('eta').textContent, 'Completata');
@@ -225,7 +243,7 @@ test('search freezes route and budget before awaiting the estimate', async () =>
 
   e.get('destinations').value = 'BCN';
   e.get('budget').value = '150,50';
-  const searchPromise = e.get('search').onclick();
+  const searchPromise = e.get('searchForm').onsubmit({ preventDefault() {} });
   // Mutate the form while /api/estimate is in flight!
   e.get('destinations').value = 'MAD';
   e.get('budget').value = '200';
@@ -484,6 +502,38 @@ test('stale out-of-order estimate responses do not overwrite newer estimate', as
   est1Gate.resolve();
   await p1;
   assert(e.get('estimateText').textContent.includes('12 richieste'));
+});
+
+test('editing the criteria invalidates an estimate that is still in flight', async () => {
+  const gate = deferred();
+  const { elements: e } = setup(async url => {
+    if (url !== '/api/estimate') return { ok: true, status: 200, json: async () => [] };
+    await gate.promise;
+    return { ok: true, status: 200, json: async () => ({ tasks: 18, cached: 0, minimum_seconds: 10 }) };
+  });
+  const estimate = e.get('estimate').onclick();
+  e.get('budget').value = '104';
+  e.get('budget').oninput();
+  gate.resolve();
+  await estimate;
+  assert.equal(e.get('estimateText').textContent, 'Stima di richieste e tempi');
+});
+
+test('a saved search that no longer exists returns to the initial view', async () => {
+  let views = 0;
+  const { elements: e, intervals, storage } = setup(async url => {
+    if (url.includes('/removed?')) {
+      views++;
+      return { ok: false, status: 404, json: async () => ({ detail: 'Ricerca inesistente' }) };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  }, { 'flight-job': 'removed' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(storage.get('flight-job'), '');
+  assert.equal(e.get('searchProgress').hidden, true);
+  assert.match(e.get('results').innerHTML, /Ricerca non disponibile/);
+  intervals[0]();
+  assert.equal(views, 1);
 });
 
 test('partial coverage warning is shown when uncertain pairs were excluded', async () => {

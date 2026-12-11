@@ -11,8 +11,8 @@ import urllib.request
 import uuid
 from bisect import bisect_right
 from collections import OrderedDict, deque
-from contextlib import asynccontextmanager, contextmanager
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fast_flights import FlightQuery, create_query
@@ -855,8 +856,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def db():
-    conn = sqlite3.connect(DB, timeout=30, isolation_level=None)
+def db(*, check_same_thread: bool = True):
+    conn = sqlite3.connect(DB, timeout=30, isolation_level=None, check_same_thread=check_same_thread)
     try:
         conn.execute('PRAGMA busy_timeout=30000')
         conn.execute('PRAGMA foreign_keys=ON')
@@ -2690,7 +2691,14 @@ def _finalize_if_no_pending(conn: sqlite3.Connection, search_id: str, busy_count
             )
 
 
-def run_task(search_id: str, index: int, task, stop: threading.Event | None = None) -> None:
+def run_task(
+    search_id: str,
+    index: int,
+    task,
+    stop: threading.Event | None = None,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> None:
     _mark_in_flight(search_id, index)
     http_attempts = 0
 
@@ -2699,7 +2707,7 @@ def run_task(search_id: str, index: int, task, stop: threading.Event | None = No
         http_attempts += 1
 
     try:
-        with db() as conn:
+        with (db() if conn is None else nullcontext(conn)) as conn:
             row = conn.execute(
                 """
                 SELECT s.status, t.status
@@ -2999,17 +3007,21 @@ def _next_tasks(conn: sqlite3.Connection, search_id: str, busy: list[int]) -> de
 
 
 def worker(stop: threading.Event) -> None:
-    pending: dict[tuple[str, int], object] = {}
+    pending: dict[tuple[str, int], tuple[Future[None], sqlite3.Connection]] = {}
+    available_connections: list[sqlite3.Connection] = []
     rt_buffers: dict[str, deque] = {}
     rr_last_id: str | None = None
     should_check = True
 
-    with db() as conn, ThreadPoolExecutor(max_workers=WORKERS) as pool:
+    # Each task borrows an exclusive connection until its future ends. Close these
+    # connections after all executor threads have stopped, including on shutdown.
+    with db() as conn, ExitStack() as task_connections, ThreadPoolExecutor(max_workers=WORKERS) as pool:
         while not stop.is_set():
-            finished = [key for key, fut in pending.items() if fut.done()]
+            finished = [key for key, (future, _) in pending.items() if future.done()]
             if finished:
                 for key in finished:
-                    pending.pop(key, None)
+                    _, task_conn = pending.pop(key)
+                    available_connections.append(task_conn)
                 should_check = True
 
             pause_wait_hint = 0.0
@@ -3080,9 +3092,18 @@ def worker(stop: threading.Event) -> None:
                     while queues and len(pending) < WORKERS:
                         sid, tasks = queues.popleft()
                         t_idx, task = tasks.popleft()
+                        try:
+                            task_conn = (
+                                available_connections.pop() if available_connections
+                                else task_connections.enter_context(db(check_same_thread=False))
+                            )
+                        except sqlite3.Error as exc:
+                            _record_task_error(sid, str(exc))
+                            continue
                         _mark_in_flight(sid, t_idx)
                         try:
-                            pending[(sid, t_idx)] = pool.submit(run_task, sid, t_idx, task, stop)
+                            future = pool.submit(run_task, sid, t_idx, task, stop, conn=task_conn)
+                            pending[(sid, t_idx)] = (future, task_conn)
                         except Exception:
                             _clear_in_flight(sid, t_idx)
                             raise
@@ -3145,6 +3166,7 @@ async def lifespan(app_instance: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=4096, compresslevel=4)
 
 
 def public(search_id: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE, direct: bool = False) -> dict:
@@ -3293,7 +3315,8 @@ def estimate(p: dict):
             'source_pause_reason': pause_info['reason'] if wait_seconds > 0 else None,
         }
         if normalized.get('roundtrip') and not normalized.get('split_only'):
-            _, fast_tasks = plan(dict(normalized, split_only=True))
+            # Fast mode uses exactly the one-way tasks already present in the full plan.
+            fast_tasks = [task for task in tasks if not task[3]]
             if len(fast_tasks) < len(tasks):
                 fast_cached = sum(cache_key(t) in keys for t in fast_tasks)
                 fast_net = len(fast_tasks) - fast_cached

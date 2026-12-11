@@ -26,7 +26,7 @@ Aprire http://localhost:8010. Sul telefono usare `http://IP-DEL-PC:8010` nella s
 ## Come cercare
 Nei campi di partenza e destinazione, digitare una città, il nome di un aeroporto o il suo codice IATA e scegliere un suggerimento. Per aggiungere più aeroporti, separare i termini con una virgola. Si possono inserire direttamente anche i codici IATA.
 
-Sulla mappa, scegliere il gruppo Partenza o Destinazione. Con **Cerchio**, toccare la mappa per posizionare il centro e usare il cursore per regolare il raggio. Con **Poligono**, posizionare almeno tre vertici e scegliere **Chiudi area**. Gli aeroporti contenuti nella forma compilano il campo del gruppo selezionato. Ogni gruppo mantiene la propria area e i codici restano modificabili. Il catalogo locale OurAirports contiene aeroporti con servizio di linea dichiarato. I fusi orari IANA sono in `airport_timezones.json`.
+La mappa si apre in modalità **Esplora**. Per compilare un campo dalla mappa, scegliere Partenza o Destinazione e attivare **Cerchio** o **Poligono**. Con **Cerchio**, toccare la mappa per posizionare il centro e usare il cursore per regolare il raggio. Con **Poligono**, posizionare almeno tre vertici e scegliere **Chiudi area**. Ogni gruppo mantiene la propria area e i codici restano modificabili. Il catalogo locale OurAirports contiene aeroporti con servizio di linea dichiarato. I fusi orari IANA sono in `airport_timezones.json`.
 
 Il **Budget massimo** è facoltativo e si applica al prezzo totale in euro, compresa la somma dei biglietti separati. Le offerte entro il limite sono ordinate per prezzo e mostrate in pagine da cinque.
 
@@ -68,8 +68,8 @@ node tests/ui.test.cjs
 
 Risultati locali su fonte simulata (non sono una promessa sui tempi della fonte live Google Flights; una ricerca fredda di default da 106 query mantiene il minimo globale di ~105 s prima dell'ultimo avvio per via dell'intervallo di 1 s tra richieste di rete):
 - Ricerca da 106 richieste, mediana di tre esecuzioni con fonte simulata (latenza 250 ms, avvii distanziati di 40 ms per la prova): da **11,0 a 5,5 s** a cache vuota e da **3,35 s a 23 ms** con un’offerta già in cache per richiesta.
-- Suite Python: **81 test** (`test_engine`, `test_performance`, `test_source`) con data di riferimento controllata.
-- Suite JavaScript: **15 test** in `tests/ui.test.cjs`.
+- Suite Python con **92 test** (`test_engine`, `test_performance`, `test_source`) e data di riferimento controllata.
+- Suite JavaScript con **20 test** in `tests/ui.test.cjs`.
 - Fixture di 60.000 combinazioni (1.480 offerte): prima pagina in **~88 ms** in-process (**~56 ms** HTTP locale), picco memoria **10,77 MiB** e fino a **5** risultati completi materializzati per pagina. Su 30 letture della stessa pagina con l’indice in cache, p95 di **~2,8 ms** in-process e **~24 ms** via HTTP locale.
 - Creazione con 106 richieste di default in **~11 ms** e con 7.996 richieste su 90 giorni in **~52 ms**. Cronologia di 20 ricerche (30 letture) con p95 di **~2,8 ms**. Completamento simulato di 17 richieste in **~265 ms**.
 
