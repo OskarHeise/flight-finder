@@ -546,11 +546,12 @@ function applyJobView(j, viewId, viewPage, viewDirect) {
   const waitSec = Number(j.source_wait_seconds || 0);
   const inFlightNote = inFlight > 0 ? ` · ${inFlight} in volo` : '';
   const waitKind = j.source_wait_source === 'provider_retry_after' ? 'Retry-After fonte' : 'pausa interna';
+  const deferredOnly = j.status === 'blocked' && j.block_code === 'deferred_keys_remaining';
   const statusLabel = j.status === 'running' && waitSec > 0
     ? 'Attesa della fonte · ripresa tra ' + duration(waitSec)
     : j.status === 'blocked' && waitSec > 0
       ? (states[j.status] || j.status) + ' · attesa ' + duration(waitSec) + ' (' + waitKind + ')'
-      : states[j.status] || j.status;
+      : deferredOnly ? 'Risultati parziali' : states[j.status] || j.status;
   setText('status', `${statusLabel} · ${number.format(j.done)}/${number.format(j.total_tasks)} richieste${inFlightNote}`);
 
   const statusChanged = lastStatus !== null && lastStatus !== j.status;
@@ -620,7 +621,7 @@ function applyJobView(j, viewId, viewPage, viewDirect) {
       );
     }
     if (j.partial_results && j.status !== 'complete' && j.status !== 'running') {
-      parts.push('Risultati parziali salvati. Riprendi verifica solo le chiavi rimaste.');
+      parts.push('Risultati parziali salvati. Scegli Riprendi per verificare solo le richieste rimaste.');
     }
     setText('taskDetails', parts.join(' · '));
   } else {

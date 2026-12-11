@@ -15,6 +15,9 @@ import test_engine
 REF_TODAY = dt.date(2026, 6, 1)
 _NO_RESULTS_TEMPLATE = json.loads(Path('tests/fixtures/no-results.json').read_text(encoding='utf8'))
 _FLIGHT_GROUPS_TEMPLATE = json.loads(Path('tests/fixtures/flight-groups.json').read_text(encoding='utf8'))
+_CALLBACK_ERROR_HTML = (
+    '<script class="ds:1">AF_initDataCallback({key:"ds:1",data:[],errorHasStatus:true});</script>'
+)
 
 
 def _no_results_html(origin: str, destination: str, *, roundtrip: bool = False) -> str:
@@ -571,6 +574,100 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(len(timestamps), 3)
         self.assertGreaterEqual(timestamps[1] - timestamps[0], 0.10)
         self.assertGreaterEqual(timestamps[2] - timestamps[1], 0.10)
+
+    def test_callback_retry_recovers_and_caches_only_verified_response(self):
+        sid = app.create(dict(self.p, roundtrip=False))['id']
+        task = app.load(sid)['tasks'][0]
+        page = _flight_html(*task[:3], [72])
+        error = page.replace('sideChannel: {}', 'errorHasStatus: true')
+        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0):
+            client.return_value.get.side_effect = [
+                SimpleNamespace(status_code=200, text=body) for body in (error, page)
+            ]
+            app.run_task(sid, 0, task)
+            view = app.public(sid)
+            self.assertEqual((view['status'], view['done'], view['http_requests']), ('complete', 1, 2))
+            self.assertEqual((view['total_results'], view['best_price']), (1, 72))
+            self.assertTrue(app.query(task)[1])
+            self.assertEqual(client.return_value.get.call_count, 2)
+
+    def test_callback_failures_defer_only_affected_tasks_and_resume_without_duplicates(self):
+        sid = app.create(dict(self.p, roundtrip=False, end='2026-07-04'))['id']
+        tasks = app.load(sid)['tasks']
+        other = app.create(self.p)['id']
+        error = SimpleNamespace(status_code=200, text=_CALLBACK_ERROR_HTML)
+        valid = SimpleNamespace(status_code=200, text=_no_results_html('VCE', 'BCN'))
+        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0):
+            client.return_value.get.side_effect = [error, error, error, error, valid, valid, valid, valid]
+            for idx in (0, 1):
+                app.run_task(sid, idx, tasks[idx])
+            job = app.load(sid)
+            self.assertEqual((job['status'], job['deferred'], job['http_requests']), ('running', [0, 1], 4))
+            self.assertEqual(app.load_meta(other)['status'], 'running')
+            with app.db() as conn:
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM cache').fetchone()[0], 0)
+                row = conn.execute(
+                    'SELECT attempts, outcome FROM search_tasks WHERE search_id=? AND task_index=0', (sid,)
+                ).fetchone()
+                self.assertEqual(row, (2, 'callback_error'))
+            for idx in (2, 3):
+                app.run_task(sid, idx, tasks[idx])
+            with app.db() as conn:
+                app._finalize_if_no_pending(conn, sid, 0)
+            self.assertEqual(app.public(sid)['block_code'], 'deferred_keys_remaining')
+            app.action(sid, 'resume')
+            self.assertEqual(app.load(sid)['pending'], [0, 1])
+            for idx in (0, 1):
+                app.run_task(sid, idx, tasks[idx])
+            final = app.public(sid)
+            self.assertEqual((final['status'], final['done'], final['http_requests']), ('complete', 4, 8))
+
+    def test_only_consecutive_callback_failures_pause_the_affected_search(self):
+        sid = app.create(dict(self.p, roundtrip=False, end='2026-07-07'))['id']
+        tasks = app.load(sid)['tasks']
+        other = app.create(self.p)['id']
+        error = SimpleNamespace(status_code=200, text=_CALLBACK_ERROR_HTML)
+        valid = SimpleNamespace(status_code=200, text=_no_results_html('VCE', 'BCN'))
+        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0):
+            client.return_value.get.side_effect = [error] * 4 + [valid] + [error] * 6
+            for idx in range(6):
+                self.assertEqual(app.load_meta(sid)['status'], 'running')
+                app.run_task(sid, idx, tasks[idx])
+        view = app.public(sid)
+        self.assertEqual((view['status'], view['block_code']), ('blocked', 'repeated_callback_error'))
+        self.assertEqual((view['done'], view['deferred_tasks'], view['pending_tasks']), (1, 5, 1))
+        self.assertEqual(app.load_meta(other)['status'], 'running')
+
+    def test_cancel_before_callback_retry_counts_only_the_request_already_sent(self):
+        sid = app.create(dict(self.p, roundtrip=False))['id']
+        task = app.load(sid)['tasks'][0]
+
+        def cancel_during_request(*args, **kwargs):
+            app.action(sid, 'cancel')
+            return SimpleNamespace(status_code=200, text=_CALLBACK_ERROR_HTML)
+
+        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0):
+            client.return_value.get.side_effect = cancel_during_request
+            app.run_task(sid, 0, task)
+            self.assertEqual(client.return_value.get.call_count, 1)
+        view = app.public(sid)
+        self.assertEqual((view['status'], view['pending_tasks'], view['http_requests']), ('cancelled', 1, 1))
+
+    def test_callback_retry_respects_provider_pause_and_keeps_task_pending(self):
+        sid = app.create(dict(self.p, roundtrip=False))['id']
+        other = app.create(self.p)['id']
+        task = app.load(sid)['tasks'][0]
+        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0):
+            client.return_value.get.side_effect = [
+                SimpleNamespace(status_code=200, text=_CALLBACK_ERROR_HTML),
+                SimpleNamespace(status_code=429, text='', headers={'Retry-After': '180'}),
+            ]
+            app.run_task(sid, 0, task)
+        view = app.public(sid)
+        self.assertEqual((view['pending_tasks'], view['deferred_tasks'], view['http_requests']), (1, 0, 2))
+        for search in (view, app.public(other)):
+            self.assertEqual(search['status'], 'blocked')
+            self.assertGreaterEqual(search['source_wait_seconds'], 179)
 
     def test_incomplete_page_recovers_once_and_counts_only_the_valid_response(self):
         sid = app.create(dict(self.p, roundtrip=False))['id']

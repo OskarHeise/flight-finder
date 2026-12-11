@@ -65,6 +65,7 @@ CACHE_BATCH_SIZE = 32
 REQUEST_INTERVAL = 0.55
 JITTER_RATIO = 0.22
 INCOMPLETE_PAGE_PAUSE = 15.0
+CALLBACK_FAILURE_LIMIT = 3
 VERIFICATION_PAUSE = 60.0
 RECOVERY_INTERVAL = 4.0
 RECOVERY_DURATION = 15 * 60
@@ -94,6 +95,7 @@ _launch_history: deque[float] = deque()
 _DEFAULT_PARSE = parse
 _structural_error_db_key: str | None = None
 _structural_error_keys: dict[str, set[str]] = {}
+_callback_failures: dict[str, int] = {}  # Consecutive failed tasks per search, under write_lock.
 
 _REAL_CLIENT_CLASS = Client
 _client_lock = threading.Lock()
@@ -1197,6 +1199,8 @@ def _store_task_result(
     )
     if cur.rowcount == 0:
         return
+    if not cached:
+        _callback_failures.pop(search_id, None)
     _insert_offers(conn, search_id, offers, task_index=task_index)
     conn.execute(
         """
@@ -1249,6 +1253,11 @@ def _register_structural_error(code: str, canonical_key: str) -> int:
         return len(bucket)
 
 
+def _deferred_message(count: int) -> str:
+    missing = 'Manca una verifica' if count == 1 else f'Mancano {count} verifiche'
+    return f'{missing}. Risultati parziali salvati. Scegli Riprendi per riprovare solo le richieste rimaste.'
+
+
 def _defer_task(
     search_id: str,
     task_index: int,
@@ -1259,7 +1268,6 @@ def _defer_task(
     offers: list[dict] | None = None,
     http_attempts: int = 0,
     suspend_source: bool = False,
-    suspend_message: str | None = None,
 ) -> None:
     code = diagnostic.code if diagnostic is not None else outcome
     detail_json = json.dumps(diagnostic.to_dict()) if diagnostic is not None else None
@@ -1273,15 +1281,22 @@ def _defer_task(
             """,
             (outcome, int(http_attempts), code, detail_json, search_id, task_index),
         )
-        if cur.rowcount > 0:
-            if offers:
-                _insert_offers(conn, search_id, offers, task_index=task_index)
-            conn.execute(
-                'UPDATE searches SET http_requests = http_requests + ?, revision = revision + 1 WHERE id = ?',
-                (int(http_attempts), search_id),
-            )
+        if cur.rowcount == 0:
+            return
+        if offers:
+            _insert_offers(conn, search_id, offers, task_index=task_index)
+        conn.execute(
+            'UPDATE searches SET http_requests = http_requests + ?, revision = revision + 1 WHERE id = ?',
+            (int(http_attempts), search_id),
+        )
+        failures = 0
+        if outcome == OUTCOME_CALLBACK_ERROR:
+            failures = _callback_failures.get(search_id, 0) + 1
+            _callback_failures[search_id] = failures
+        else:
+            _callback_failures.pop(search_id, None)
         if suspend_source:
-            msg = suspend_message or (
+            msg = (
                 f'Due chiavi distinte hanno restituito lo stesso errore strutturale ({code}). '
                 'Nuove richieste sospese: risultati parziali salvati, puoi riprendere più tardi.'
             )
@@ -1296,22 +1311,28 @@ def _defer_task(
             )
         else:
             counts = _task_counts(conn, search_id)
-            if counts['pending'] == 0 and counts['deferred'] > 0 and in_flight_count(search_id) <= 1:
+            if counts['pending'] == 0 and in_flight_count(search_id) <= 1:
+                msg = _deferred_message(counts['deferred'])
+                block_code = 'deferred_keys_remaining'
+            elif failures >= CALLBACK_FAILURE_LIMIT:
                 msg = (
-                    f'Ricerca parziale: {counts["deferred"]} chiave/i non leggibile/i differita/e. '
-                    'Scegli Riprendi per verificare solo le chiavi rimaste.'
+                    'Google Flights continua a restituire errori anche dopo un secondo tentativo. '
+                    'Risultati parziali salvati. Scegli Riprendi per riprovare più tardi.'
                 )
-                conn.execute(
-                    """
-                    UPDATE searches
-                    SET status = 'blocked', error = ?, error_code = 'deferred_keys_remaining',
-                        error_detail_json = ?, revision = revision + 1
-                    WHERE id = ? AND status = 'running'
-                    """,
-                    (msg, detail_json, search_id),
-                )
-    if suspend_source:
-        _notify_rate_waiters()
+                block_code = 'repeated_callback_error'
+            else:
+                return
+            _callback_failures.pop(search_id, None)
+            conn.execute(
+                """
+                UPDATE searches
+                SET status = 'blocked', error = ?, error_code = ?,
+                    error_detail_json = ?, revision = revision + 1
+                WHERE id = ? AND status = 'running'
+                """,
+                (msg, block_code, detail_json, search_id),
+            )
+    _notify_rate_waiters()
 
 
 def _record_task_error(
@@ -1918,11 +1939,15 @@ def _request_flights_result(params, should_continue, *, expected=None, on_http_a
                     attempt=attempt_num,
                     key=key,
                     fields=('script.ds:1',),
-                    message='Google Flights ha restituito due pagine incomplete. Avanzamento salvato. Riprova più tardi.',
+                    message='Pagina Google Flights incompleta al secondo tentativo. Avanzamento salvato. Riprova più tardi.',
                 )
                 raise IncompleteFlightsPage(diag.message, diagnostic=diag)
             continue
 
+        # A provider-side callback failure can be transient. Share the two-attempt
+        # budget with incomplete pages and re-enter normal pacing and cancellation.
+        if result.outcome == OUTCOME_CALLBACK_ERROR and not attempt_idx:
+            continue
         if result.outcome in (OUTCOME_CALLBACK_ERROR, OUTCOME_UNKNOWN_SCHEMA):
             raise_for_parse_result(result)
 
@@ -2676,10 +2701,7 @@ def _finalize_if_no_pending(conn: sqlite3.Connection, search_id: str, busy_count
                 (search_id,),
             )
         else:
-            msg = (
-                f'Ricerca parziale: {counts["deferred"]} chiave/i non leggibile/i differita/e. '
-                'Scegli Riprendi per verificare solo le chiavi rimaste.'
-            )
+            msg = _deferred_message(counts['deferred'])
             conn.execute(
                 """
                 UPDATE searches
@@ -2782,6 +2804,7 @@ def run_task(
                     conn=conn,
                 )
     except TaskAborted:
+        _increment_task_attempts(search_id, index, http_attempts)
         return
     except PartialSourceResponseError as exc:
         partial_offers = list(getattr(exc, 'offers', None) or ())
@@ -2797,21 +2820,23 @@ def run_task(
             http_attempts=http_attempts,
             suspend_source=(distinct_count >= 2),
         )
-    except (CallbackStatusError, UnknownSchemaError) as exc:
+    except CallbackStatusError as exc:
+        _defer_task(
+            search_id, index, task, outcome=OUTCOME_CALLBACK_ERROR,
+            diagnostic=exc.diagnostic, http_attempts=http_attempts,
+        )
+    except UnknownSchemaError as exc:
         if isinstance(exc, MissingDatasetError):
             _increment_task_attempts(search_id, index, http_attempts)
             _record_task_error(search_id, str(exc), diagnostic=exc.diagnostic)
             return
-        code = exc.diagnostic.code if exc.diagnostic is not None else (
-            'callback_error' if isinstance(exc, CallbackStatusError) else 'unknown_schema'
-        )
-        outcome = OUTCOME_CALLBACK_ERROR if isinstance(exc, CallbackStatusError) else OUTCOME_UNKNOWN_SCHEMA
+        code = exc.diagnostic.code if exc.diagnostic is not None else 'unknown_schema'
         distinct_count = _register_structural_error(code, cache_key(task))
         _defer_task(
             search_id,
             index,
             task,
-            outcome=outcome,
+            outcome=OUTCOME_UNKNOWN_SCHEMA,
             diagnostic=exc.diagnostic,
             offers=None,
             http_attempts=http_attempts,
@@ -3352,13 +3377,14 @@ def action(i: str, action: str):
     with write_lock, db() as conn:
         with _tx(conn):
             row = conn.execute(
-                'SELECT status, done, cached, total_tasks FROM searches WHERE id = ?',
+                'SELECT status, cached, error_code FROM searches WHERE id = ?',
                 (i,),
             ).fetchone()
             if not row:
                 raise HTTPException(404, 'Ricerca inesistente')
-            status, done, cached, total_tasks = row
+            status, cached, error_code = row
             if status != 'complete':
+                _callback_failures.pop(i, None)
                 if action == 'cancel':
                     new_status = 'cancelled'
                     _resume_anchors.pop(i, None)
@@ -3400,7 +3426,9 @@ def action(i: str, action: str):
         _notify_rate_waiters()
     else:
         clear_structural_errors()
-        if status == 'blocked':
+        # Isolated deferred tasks (including legacy callback blocks) do not
+        # warrant slowing down every search. Existing source pauses still apply.
+        if status == 'blocked' and error_code not in ('structural_error_threshold:callback_error', 'deferred_keys_remaining'):
             _pace_source_recovery(0)
         wake_worker()
     return public(i)

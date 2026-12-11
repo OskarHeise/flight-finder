@@ -654,6 +654,17 @@ test('fast split-only option hides on one-way, shows hint in estimate, and sends
   assert.equal(e.get('fastMode').hidden, false);
 });
 
+test('only deferred requests left shows partial results with resume available', () => {
+  const { elements: e, context } = setup();
+  context.applyJobView({
+    status: 'blocked', block_code: 'deferred_keys_remaining', partial_results: true,
+    done: 198, total_tasks: 200, deferred_tasks: 2, pending_tasks: 0,
+    total_results: 0, results: [], revision: 1,
+  }, 'partial', 1, false);
+  assert.match(e.get('status').textContent, /Risultati parziali · 198\/200/);
+  assert.equal(e.get('resume').disabled, false);
+});
+
 test('blocked state shows wait, Retry-After vs internal pause, task breakdown, HTTP requests, and polls while waiting', async () => {
   let pollCalls = 0;
   const view = {
