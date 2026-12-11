@@ -1,9 +1,21 @@
-﻿import copy,json,unittest
+﻿import copy,datetime as dt,email.utils,json,time,unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 import app
-from flight_source import parse_flights,SourceResponseError
+from flight_source import (
+    OUTCOME_CALLBACK_ERROR,
+    OUTCOME_CONFIRMED_EMPTY,
+    OUTCOME_INCOMPLETE_PAGE,
+    OUTCOME_PARTIAL_READABLE,
+    OUTCOME_RESTRICTION,
+    OUTCOME_UNKNOWN_SCHEMA,
+    OUTCOME_UNPRICED_FLIGHTS,
+    OUTCOME_VERIFIED_OFFERS,
+    SourceResponseError,
+    parse_flights,
+    parse_flights_outcome,
+)
 
 FIXTURES=Path(__file__).parent/'tests'/'fixtures'
 def payload(name):return json.loads((FIXTURES/(name+'.json')).read_text(encoding='utf8'))
@@ -12,6 +24,8 @@ def html(data):return '<html><script class="ds:1">AF_initDataCallback({key: "ds:
 class SourceTests(unittest.TestCase):
  def setUp(self):
   Path('.runtime').mkdir(exist_ok=True);self.old=app.DB;app.DB=Path('.runtime')/('source-'+app.uuid.uuid4().hex+'.sqlite3');app.clear_result_cache()
+  self.enterContext(patch.object(app,'current_date',return_value=dt.date(2026,6,1)))
+  self.enterContext(patch.object(app,'source_pause_until',0));self.enterContext(patch.object(app,'source_recovery_until',0));self.enterContext(patch.object(app,'last_call',None))
  def tearDown(self):
   file=app.DB;app.DB=self.old;app.clear_result_cache()
   for suffix in ('','-wal','-shm'):Path(str(file)+suffix).unlink(missing_ok=True)
@@ -140,9 +154,180 @@ class SourceTests(unittest.TestCase):
    with self.assertRaises(SourceResponseError):app.query(('TSF','BCN','2026-11-14',''))
   with app.db() as c:self.assertEqual(c.execute('SELECT COUNT(*) FROM cache').fetchone()[0],0)
  def test_rate_limit_still_stops_search(self):
-  response=SimpleNamespace(status_code=429,text='Too many requests')
+  response=SimpleNamespace(status_code=429,text='Too many requests',headers={'Retry-After':'180'})
   with patch.object(app,'Client') as client,patch.object(app,'REQUEST_INTERVAL',0):
    client.return_value.get.return_value=response
    with self.assertRaisesRegex(RuntimeError,'limitato'):app.query(('VCE','BCN','2026-11-14',''))
+  self.assertGreater(app.source_pause_until - app.time.monotonic(), 179)
+
+ def test_all_eight_outcome_categories_and_sanitized_diagnostics(self):
+  secret_token='CjRIXy1HcmVnM3c0bm9BSUZDaVFCRy0tLS0tLS0tLXdmZ2wxOEFBQUFBR3I0UFVNS2o3MDZBEgVGUjg3ORoLCIaIAhACGgNFVVI4HXCGowI='
+  # 1. verified_offers
+  r1=parse_flights_outcome(html(payload('flight-groups')),expected_origin='VCE',expected_destination='BCN',expected_date='2026-11-14',attempt=1)
+  self.assertEqual(r1.outcome,OUTCOME_VERIFIED_OFFERS)
+  self.assertEqual(len(r1.flights),2)
+  self.assertFalse(r1.confirmed_empty)
+  # 2. confirmed_empty
+  r2=parse_flights_outcome(html(payload('no-results')),expected_origin='TSF',expected_destination='BCN',expected_date='2026-11-14',attempt=1)
+  self.assertEqual(r2.outcome,OUTCOME_CONFIRMED_EMPTY)
+  self.assertTrue(r2.confirmed_empty)
+  # 3. unpriced_flights
+  unpriced_data=payload('flight-groups');unpriced_data[2]=None;unpriced_data[3][0][0][1]=[[],secret_token]
+  r3=parse_flights_outcome(html(unpriced_data),expected_origin='VCE',expected_destination='BCN',expected_date='2026-11-14',attempt=1)
+  self.assertEqual(r3.outcome,OUTCOME_UNPRICED_FLIGHTS)
+  self.assertEqual(r3.flights,[])
+  self.assertEqual(r3.unpriced_count,1)
+  self.assertFalse(r3.confirmed_empty)
+  # 4. partial_readable (group 2 valid, group 3 bad price schema)
+  partial_data=payload('flight-groups');partial_data[3][0][0][1]=[['EUR','200'],secret_token]
+  r4=parse_flights_outcome(html(partial_data),expected_origin='VCE',expected_destination='BCN',expected_date='2026-11-14',attempt=2)
+  self.assertEqual(r4.outcome,OUTCOME_PARTIAL_READABLE)
+  self.assertEqual(len(r4.flights),1)
+  self.assertEqual(r4.flights[0].price,338)
+  self.assertEqual(r4.diagnostic.attempt,2)
+  self.assertEqual(r4.diagnostic.key,('VCE','BCN','2026-11-14',''))
+  self.assertTrue(r4.diagnostic.fields)
+  # 5. unknown_schema (all groups unreadable)
+  bad_all=payload('flight-groups');bad_all[2]='corrupt-group';bad_all[3]='corrupt-group'
+  r5=parse_flights_outcome(html(bad_all),expected_origin='VCE',expected_destination='BCN',expected_date='2026-11-14',attempt=1)
+  self.assertEqual(r5.outcome,OUTCOME_UNKNOWN_SCHEMA)
+  self.assertEqual(r5.flights,[])
+  # 6. incomplete_page
+  r6=parse_flights_outcome('<html><title>Google Flights</title></html>',expected_origin='VCE',expected_destination='BCN',expected_date='2026-11-14',attempt=1)
+  self.assertEqual(r6.outcome,OUTCOME_INCOMPLETE_PAGE)
+  # 7. callback_error
+  cb_html=html(payload('no-results')).replace('sideChannel: {}','errorHasStatus: true, sideChannel: {}')
+  r7=parse_flights_outcome(cb_html,expected_origin='TSF',expected_destination='BCN',expected_date='2026-11-14',attempt=1)
+  self.assertEqual(r7.outcome,OUTCOME_CALLBACK_ERROR)
+  # 8. restriction (verification and consent)
+  r8a=parse_flights_outcome('<html><title>Verifying...</title><script>SOCS=CAI</script></html>',expected_origin='VCE',expected_destination='BCN',expected_date='2026-11-14',attempt=1)
+  r8b=parse_flights_outcome('<html>Before you continue to Google</html>',expected_origin='VCE',expected_destination='BCN',expected_date='2026-11-14',attempt=1)
+  self.assertEqual(r8a.outcome,OUTCOME_RESTRICTION)
+  self.assertEqual(r8b.outcome,OUTCOME_RESTRICTION)
+  # Structured diagnostics never leak HTML, cookies, or provider tokens.
+  for res in (r1,r2,r3,r4,r5,r6,r7,r8a,r8b):
+   serialized=json.dumps(res.diagnostic.to_dict())
+   self.assertNotIn('<html',serialized.lower())
+   self.assertNotIn('<script',serialized.lower())
+   self.assertNotIn('SOCS',serialized)
+   self.assertNotIn(secret_token,serialized)
+   self.assertNotIn('CAISA0VV',serialized)
+
+ def test_mixed_group_partial_readable_preserves_offer_defers_key_and_continues(self):
+  partial_data=payload('flight-groups')
+  partial_data[3]='unexpected-group-shape'
+  valid_empty=payload('no-results')
+  tasks=[('VCE','BCN','2026-11-14',''),('TSF','BCN','2026-11-14','')]
+  sid=app.uuid.uuid4().hex
+  app.save(dict(id=sid,tasks=tasks,parameters=dict(roundtrip=False,origins=['VCE','TSF'],destinations=['BCN'],start='2026-11-14',end='2026-11-14'),done=0,cached=0,completed=[],status='running',offers=[],error=None))
+  with patch.object(app,'Client') as client,patch.object(app,'REQUEST_INTERVAL',0):
+   client.return_value.get.side_effect=[
+    SimpleNamespace(status_code=200,url='',text=html(partial_data)),
+    SimpleNamespace(status_code=200,url='',text=html(valid_empty)),
+   ]
+   app.run_task(sid,0,tasks[0])
+   mid=app.public(sid)
+   self.assertEqual(mid['status'],'running')
+   self.assertEqual(mid['done'],0)
+   self.assertEqual(mid['deferred_tasks'],1)
+   self.assertEqual(mid['pending_tasks'],1)
+   self.assertEqual(mid['total_results'],1)
+   self.assertEqual(mid['best_price'],338)
+   self.assertEqual(mid['http_requests'],1)
+   # Partial response must NOT be cached.
+   with app.db() as c:
+    self.assertIsNone(c.execute('SELECT 1 FROM cache WHERE key=?',(app.cache_key(tasks[0]),)).fetchone())
+   # Second key still succeeds without being blocked by the isolated partial key.
+   app.run_task(sid,1,tasks[1])
+  final=app.public(sid)
+  self.assertEqual(final['verified_tasks'],1)
+  self.assertEqual(final['deferred_tasks'],1)
+  self.assertEqual(final['pending_tasks'],0)
+  self.assertEqual(final['total_results'],1)
+  self.assertEqual(final['http_requests'],2)
+
+ def test_route_and_date_coherence_validation_blocks_false_confirmed_empty(self):
+  # Wrong origin/destination in empty payload -> route_mismatch, not confirmed_empty.
+  r_wrong_route=parse_flights_outcome(html(payload('no-results')),expected_origin='MXP',expected_destination='PFO',expected_date='2027-02-18')
+  self.assertEqual(r_wrong_route.outcome,OUTCOME_UNKNOWN_SCHEMA)
+  self.assertEqual(r_wrong_route.diagnostic.code,'route_mismatch')
+  self.assertFalse(r_wrong_route.confirmed_empty)
+  # One-way receiving 2-leg route context -> route_leg_count_mismatch.
+  two_leg=payload('no-results');two_leg[1]=[['TSF','BCN'],['BCN','TSF']]
+  r_legs=parse_flights_outcome(html(two_leg),expected_origin='TSF',expected_destination='BCN',expected_date='2026-11-14')
+  self.assertEqual(r_legs.outcome,OUTCOME_UNKNOWN_SCHEMA)
+  self.assertEqual(r_legs.diagnostic.code,'route_leg_count_mismatch')
+  # Wrong date in route context -> date_mismatch.
+  dated=payload('no-results');dated[1]=[['TSF','BCN','2026-11-15']]
+  r_date=parse_flights_outcome(html(dated),expected_origin='TSF',expected_destination='BCN',expected_date='2026-11-14')
+  self.assertEqual(r_date.outcome,OUTCOME_UNKNOWN_SCHEMA)
+  self.assertEqual(r_date.diagnostic.code,'date_mismatch')
+  # Doubtful empty route context without recognizable IATA codes -> never confirmed_empty.
+  doubtful=payload('no-results');doubtful[1]=[[[['']], [['']]]]
+  r_doubt=parse_flights_outcome(html(doubtful),expected_origin='TSF',expected_destination='BCN',expected_date='2026-11-14')
+  self.assertEqual(r_doubt.outcome,OUTCOME_UNKNOWN_SCHEMA)
+  self.assertFalse(r_doubt.confirmed_empty)
+  # Flight payload whose flights are all for a different date -> flight_route_or_date_mismatch, never cached as empty.
+  r_fdate=parse_flights_outcome(html(payload('flight-groups')),expected_origin='VCE',expected_destination='BCN',expected_date='2026-11-15')
+  self.assertEqual(r_fdate.outcome,OUTCOME_UNKNOWN_SCHEMA)
+  self.assertEqual(r_fdate.diagnostic.code,'flight_route_or_date_mismatch')
+  self.assertFalse(r_fdate.confirmed_empty)
+
+ def test_legacy_empty_cache_reused_without_invalidation_and_never_prunes_returns(self):
+  p={'origins':['TSF'],'destinations':['BCN'],'start':'2026-11-14','end':'2026-11-14','min':3,'max':3,'roundtrip':True,'split_only':True,'openjaw':False,'alternate':False}
+  sid=app.create(p)['id']
+  doc=app.load(sid)
+  out_task=('TSF','BCN','2026-11-14','')
+  ret_task=('BCN','TSF','2026-11-17','')
+  self.assertEqual(set(doc['tasks']),{out_task,ret_task})
+  # Seed legacy 3-column cache row '[]' WITHOUT cache_meta provenance.
+  with app.db() as conn:
+   conn.execute('INSERT INTO cache VALUES (?, ?, ?)',(app.cache_key(out_task),time.time(),'[]'))
+   net=list(app._next_tasks(conn,sid,[]))
+  # Legacy cache hit WAS consumed (no invalidation), and return leg MUST NOT be pruned!
+  after=app.public(sid)
+  self.assertEqual(after['cached'],1)
+  self.assertEqual(after['verified_tasks'],1)
+  self.assertEqual(after['superfluous_tasks'],0)
+  self.assertEqual([t for _,t in net],[ret_task])
+
+ def test_429_and_503_numeric_and_http_date_retry_after_persist_across_restart(self):
+  now_wall=time.time()
+  future_http_date=email.utils.format_datetime(dt.datetime.fromtimestamp(now_wall+95,tz=dt.timezone.utc),usegmt=True)
+  cases=[
+   (429,{'Retry-After':'150'},145,'rate_limit_429','provider_retry_after'),
+   (503,{'Retry-After':'45'},40,'http_503','provider_retry_after'),
+   (503,{'Retry-After':future_http_date},85,'http_503','provider_retry_after'),
+  ]
+  for status_code,headers,min_wait,expected_code,expected_src in cases:
+   with self.subTest(status_code=status_code,headers=headers):
+    app.source_pause_until=0.0;app.source_recovery_until=0.0
+    sid=app.create({'origins':['TSF'],'destinations':['BCN'],'start':'2026-11-14','end':'2026-11-14','roundtrip':False})['id']
+    task=app.load(sid)['tasks'][0]
+    with patch.object(app,'Client') as client,patch.object(app,'REQUEST_INTERVAL',0):
+     client.return_value.get.return_value=SimpleNamespace(status_code=status_code,url='',text='',headers=headers)
+     app.run_task(sid,0,task)
+    blocked=app.public(sid)
+    self.assertEqual(blocked['status'],'blocked')
+    self.assertEqual(blocked['block_code'],expected_code)
+    self.assertEqual(blocked['source_wait_source'],expected_src)
+    self.assertGreaterEqual(blocked['source_wait_seconds'],min_wait)
+    # Simulate process restart: wipe in-memory globals and restore from SQLite.
+    app.source_pause_until=0.0;app.source_recovery_until=0.0;app.source_pause_code=None;app.source_pause_reason=None
+    restored=app.restore_source_state(force=True)
+    self.assertGreaterEqual(restored['remaining'],min_wait)
+    self.assertEqual(restored['code'],expected_code)
+    after_restart=app.public(sid)
+    self.assertGreaterEqual(after_restart['source_wait_seconds'],min_wait)
+    self.assertEqual(after_restart['source_wait_source'],expected_src)
+
+ def test_custom_parse_monkeypatch_contract_preserved(self):
+  sid=app.create({'origins':['TSF'],'destinations':['BCN'],'start':'2026-11-14','end':'2026-11-14','roundtrip':False})['id']
+  task=app.load(sid)['tasks'][0]
+  with patch.object(app,'parse',return_value=[]) as custom_parse,patch.object(app,'Client') as client,patch.object(app,'REQUEST_INTERVAL',0):
+   client.return_value.get.return_value=SimpleNamespace(status_code=200,url='',text='<html>custom</html>')
+   app.run_task(sid,0,task)
+   custom_parse.assert_called_once_with('<html>custom</html>')
+  self.assertEqual(app.load_meta(sid)['status'],'complete')
 
 if __name__=='__main__':unittest.main()

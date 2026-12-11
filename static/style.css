@@ -220,6 +220,8 @@ h2 { font: 660 23px/1.15 var(--heading); letter-spacing: -.035em; margin: 0; }
 .budget-input input::placeholder { color: var(--muted); }
 .check { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; cursor: pointer; }
 .check input { accent-color: var(--blue); margin: 0; }
+.fast-mode { align-items: flex-start; margin: 2px 0 10px; line-height: 1.35; }
+.fast-mode input { margin-top: 2px; }
 details { color: var(--muted); font-size: 12px; margin: 11px 0 9px; }
 summary { cursor: pointer; width: fit-content; font-weight: 650; }
 summary:hover { color: var(--ink); }
@@ -389,9 +391,17 @@ progress::-webkit-progress-bar { background: #263248; }
 progress::-webkit-progress-value { background: #9bb9fe; border-radius: inherit; }
 progress::-moz-progress-bar { background: #9bb9fe; }
 
+.task-details { margin: 7px 0 0; color: var(--muted); font-size: 11px; line-height: 1.45; }
+.task-details:empty { display: none; }
+
 .error, .notice { margin: 9px 0; padding: 8px 10px; border: 1px solid #975970; background: #3f2534; color: #ffd2e0; border-radius: 8px; font-size: 12px; }
 .notice { border-color: #6a5a3f; background: #292437; color: #ffdaaa; }
 .error:empty, .notice:empty { display: none; }
+.external-search { margin: 12px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
+.external-search summary { color: var(--blue); cursor: pointer; }
+.external-fields { display: flex; flex-wrap: wrap; gap: 8px 12px; margin: 12px 0; }
+.external-fields label { display: grid; gap: 4px; font-size: 12px; }
+.external-fields :is(input, select) { color: var(--ink); background: var(--control); border: 1px solid var(--border); border-radius: 6px; padding: 6px; }
 .empty { padding: 22px 10px; text-align: center; color: var(--muted); }
 .empty p { margin: 0; }
 

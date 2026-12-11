@@ -519,9 +519,14 @@ test('partial coverage warning is shown when uncertain pairs were excluded', asy
 });
 
 test('source pause shows the wait and keeps saved progress available', async () => {
+  const departure = new Date();
+  departure.setDate(departure.getDate() + 10);
+  const start = departure.toLocaleDateString('sv-SE');
   const view = {
     id: 'rate-1', status: 'running', done: 216, total_tasks: 468, cached: 0,
     total_results: 0, results: [], revision: 1, source_wait_seconds: 14,
+    parameters: { origins: ['VCE', 'TSF'], destinations: ['BCN', 'GRO'], start, end: start, roundtrip: true,
+      min: 3, max: 7, openjaw: true, alternate: true },
   };
   const { elements: e, intervals } = setup(async url => ({
     ok: true, status: 200, json: async () => url.includes('/rate-1?') ? view : [],
@@ -534,4 +539,191 @@ test('source pause shows the wait and keeps saved progress available', async () 
   assert.equal(e.get('error').textContent, view.error);
   assert.match(e.get('results').innerHTML, /Avanzamento salvato/);
   assert.equal(e.get('resume').disabled, false);
+  assert.equal(e.get('externalSearch').hidden, false);
+  e.get('externalOrigin').value = 'TSF';
+  e.get('externalOrigin').onchange();
+  e.get('externalNights').value = '5';
+  e.get('externalNights').onchange();
+  departure.setDate(departure.getDate() + 5);
+  const returning = departure.toLocaleDateString('sv-SE');
+  assert.ok(e.get('externalLinks').innerHTML.includes(`https://www.kayak.it/flights/TSF-BCN/${start}/${returning}/1adults`));
+  e.get('externalBackFrom').value = 'GRO';
+  e.get('externalBackFrom').onchange();
+  assert.ok(e.get('externalLinks').innerHTML.includes(`https://www.kayak.it/flights/GRO-TSF/${returning}/1adults`));
+});
+
+test('KAYAK opens from the form without starting an automated search', () => {
+  const requests = [];
+  const { elements: e } = setup(async (url, options) => {
+    requests.push([url, options?.method]);
+    return { ok: true, status: 200, json: async () => [] };
+  });
+  e.get('one').onclick();
+  const day = e.get('start').value;
+  e.get('searchExternal').onclick();
+  assert.equal(e.get('externalSearch').hidden, false);
+  assert.equal(e.get('externalStay').hidden, true);
+  assert.ok(e.get('externalLinks').innerHTML.includes(`https://www.kayak.it/flights/VCE-BCN/${day}/1adults`));
+  assert.equal(requests.some(([, method]) => method === 'POST'), false);
+});
+
+test('fast split-only option hides on one-way, shows hint in estimate, and sends split_only', async () => {
+  const estimatePayloads = [];
+  const { elements: e } = setup(async (url, options) => {
+    if (url === '/api/airports') return { ok: true, status: 200, json: async () => [] };
+    if (url === '/api/searches') return { ok: true, status: 200, json: async () => [] };
+    if (url === '/api/estimate') {
+      const body = JSON.parse(options.body);
+      estimatePayloads.push(body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () =>
+          body.split_only
+            ? { tasks: 198, cached: 0, minimum_seconds: 130 }
+            : { tasks: 468, cached: 0, minimum_seconds: 510, fast_tasks: 198 },
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+
+  await e.get('estimate').onclick();
+  assert.equal(estimatePayloads.at(-1).split_only, false);
+  assert(e.get('estimateText').textContent.includes('(198 con Ricerca rapida)'));
+
+  e.get('splitOnly').checked = true;
+  e.get('splitOnly').onchange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(estimatePayloads.at(-1).split_only, true);
+  assert(e.get('estimateText').textContent.includes('198 richieste'));
+  assert(!e.get('estimateText').textContent.includes('con Ricerca rapida'));
+
+  e.get('one').onclick();
+  assert.equal(e.get('fastMode').hidden, true);
+  e.get('round').onclick();
+  assert.equal(e.get('fastMode').hidden, false);
+});
+
+test('blocked state shows wait, Retry-After vs internal pause, task breakdown, HTTP requests, and polls while waiting', async () => {
+  let pollCalls = 0;
+  const view = {
+    id: 'blk-1',
+    status: 'blocked',
+    done: 81,
+    total_tasks: 168,
+    verified_tasks: 69,
+    superfluous_tasks: 12,
+    deferred_tasks: 1,
+    pending_tasks: 86,
+    http_requests: 61,
+    cached: 11,
+    total_results: 3,
+    results: [
+      {
+        kind: 'roundtrip',
+        price: 79,
+        origin: 'MXP',
+        destination: 'PFO',
+        date: '2027-02-18',
+        return_date: '2027-02-21',
+        airlines: ['Ryanair'],
+        stops: 0,
+        segments: [],
+        url: 'https://www.google.com/travel/flights',
+        found_at: '2026-12-11T10:00:00Z',
+      },
+    ],
+    best_price: 79,
+    revision: 81,
+    in_flight: 0,
+    error: 'Google ha limitato le richieste. Ricerca sospesa: riprova più tardi.',
+    block_code: 'rate_limit_429',
+    block_reason: 'Google ha limitato le richieste. Ricerca sospesa: riprova più tardi.',
+    source_wait_seconds: 120,
+    source_wait_source: 'provider_retry_after',
+    partial_results: true,
+    parameters: {
+      origins: ['MXP', 'BGY', 'TRN', 'LIN'],
+      destinations: ['PFO', 'LCA'],
+      start: '2027-02-18',
+      end: '2027-02-22',
+      min: 3,
+      max: 4,
+      roundtrip: true,
+      max_price: 100,
+    },
+  };
+  const { elements: e, intervals } = setup(
+    async url => {
+      if (url === '/api/airports') return { ok: true, status: 200, json: async () => [] };
+      if (url === '/api/searches') return { ok: true, status: 200, json: async () => [] };
+      pollCalls++;
+      return { ok: true, status: 200, json: async () => view };
+    },
+    { 'flight-job': 'blk-1' }
+  );
+
+  await new Promise(r => setImmediate(r));
+  assert.equal(pollCalls, 1);
+  assert.match(e.get('status').textContent, /attesa 2 min \(Retry-After fonte\)/);
+  assert.equal(e.get('eta').textContent, 'Attesa 2 min');
+  const details = e.get('taskDetails').textContent;
+  assert.match(details, /Verificate: 69/);
+  assert.match(details, /Superflue: 12/);
+  assert.match(details, /Differite: 1/);
+  assert.match(details, /Pendenti: 86/);
+  assert.match(details, /HTTP effettive \(inclusi retry\): 61/);
+  assert.match(details, /Cache: 11/);
+  assert.match(details, /Motivo: rate_limit_429/);
+  assert.match(details, /Attesa comunicata dalla fonte \(Retry-After\): 2 min/);
+  assert.match(details, /Risultati parziali salvati/);
+  assert.equal(e.get('resume').disabled, false);
+
+  // While blocked with active source_wait_seconds > 0, timer MUST continue polling.
+  Object.assign(view, { source_wait_seconds: 30, source_wait_source: 'internal_limit', revision: 82 });
+  intervals[0]();
+  await new Promise(r => setImmediate(r));
+  assert.equal(pollCalls, 2);
+  assert.match(e.get('status').textContent, /attesa 30 s \(pausa interna\)/);
+  assert.match(e.get('taskDetails').textContent, /Pausa interna: 30 s/);
+
+  // Once source_wait_seconds reaches 0 while blocked, timer polls once to read 0 then stops.
+  Object.assign(view, { source_wait_seconds: 0, source_wait_source: null, revision: 83 });
+  intervals[0]();
+  await new Promise(r => setImmediate(r));
+  assert.equal(pollCalls, 3);
+  assert.equal(e.get('eta').textContent, 'In pausa');
+
+  intervals[0]();
+  await new Promise(r => setImmediate(r));
+  assert.equal(pollCalls, 3);
+});
+
+test('estimate distinguishes internal pacing limit and reports active source pause', async () => {
+  const { elements: e } = setup(async url => {
+    if (url === '/api/airports') return { ok: true, status: 200, json: async () => [] };
+    if (url === '/api/searches') return { ok: true, status: 200, json: async () => [] };
+    if (url === '/api/estimate') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          tasks: 168,
+          cached: 12,
+          minimum_seconds: 180,
+          fast_tasks: 88,
+          source_wait_seconds: 90,
+          source_wait_source: 'provider_retry_after',
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+
+  await e.get('estimate').onclick();
+  const txt = e.get('estimateText').textContent;
+  assert.match(txt, /168 richieste/);
+  assert.match(txt, /limite interno/);
+  assert.match(txt, /88 con Ricerca rapida/);
+  assert.match(txt, /pausa fonte attiva \(2 min, Retry-After\)/);
 });

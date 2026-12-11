@@ -84,6 +84,10 @@
           <label for="min">Notti minime<input id="min" type="number" min="1" max="90" value="3"></label>
           <label for="max">Notti massime<input id="max" type="number" min="1" max="90" value="7"></label>
         </div>
+        <label id="fastMode" class="check fast-mode">
+          <input id="splitOnly" type="checkbox">
+          <span>Ricerca rapida (solo tratte singole combinate, meno richieste e blocchi)</span>
+        </label>
         <label class="budget-label" for="budget">Budget massimo <span>Facoltativo</span></label>
         <div class="budget-input">
           <span aria-hidden="true">€</span>
@@ -103,6 +107,7 @@
         </div>
         <p id="formError" class="error" role="alert"></p>
         <button id="search" type="button" class="primary"><span id="searchLabel">Trova voli</span><span class="launch-arrow" aria-hidden="true">↗</span></button>
+        <button id="searchExternal" type="button" class="text-btn" aria-controls="externalSearch">Confronta su KAYAK</button>
       </section>
 
       <section id="mappa" class="panel map-panel" aria-labelledby="map-title">
@@ -161,8 +166,21 @@
         <div><button id="cancel" class="text-btn" disabled>Ferma</button><button id="resume" class="text-btn" disabled>Riprendi</button></div>
       </div>
       <progress aria-label="Avanzamento ricerca" id="progress" max="1" value="0"></progress>
+      <p id="taskDetails" class="task-details" role="status"></p>
       <p id="error" class="error" role="alert"></p>
       <p id="coverage" class="notice" role="status"></p>
+      <details id="externalSearch" class="external-search" hidden>
+        <summary>Confronta su KAYAK</summary>
+        <div class="external-fields">
+          <label>Partenza <select id="externalOrigin"></select></label>
+          <label>Destinazione <select id="externalDestination"></select></label>
+          <label>Data di partenza <input id="externalDate" type="date" required></label>
+          <label id="externalStay">Notti <input id="externalNights" type="number" step="1" required></label>
+          <label id="externalBackFromField" hidden>Partenza del ritorno <select id="externalBackFrom"></select></label>
+          <label id="externalBackToField" hidden>Arrivo del ritorno <select id="externalBackTo"></select></label>
+        </div>
+        <div id="externalLinks" class="links"></div>
+      </details>
       <div id="results"></div>
       <div id="pagination" class="pagination" hidden>
         <button id="prev" class="secondary" disabled>← Precedenti</button>
@@ -172,9 +190,10 @@
       <details class="history"><summary>Ricerche recenti</summary><div id="history"></div></details>
     </section>
     <footer>
-      Prezzi rilevati su Google Flights, da riconfermare prima dell’acquisto. I link aprono la ricerca sulla fonte.
+      Prezzi rilevati su Google Flights, da riconfermare prima dell’acquisto.
       Bagagli ed extra da verificare. I biglietti separati richiedono due acquisti.
       Le quotazioni A/R con ritorno da scegliere sono escluse dal filtro dei voli diretti.
+      I limiti di pianificazione e ritmo sono limiti interni dell’app, distinti da eventuali attese Retry-After comunicate dalla fonte; la disponibilità di Google Flights non è garantita.
     </footer>
   </main>
   <script src="/static/leaflet.js"></script>

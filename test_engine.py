@@ -433,6 +433,57 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(app.action(i, 'resume')['status'], 'running')
         self.assertEqual(app.load(i)['done'], 0)
 
+    def test_split_only_fast_mode_cuts_roundtrip_tasks_and_estimate_reports_hint(self):
+        p = {
+            'origins': ['TRN', 'BGY', 'MXP'],
+            'destinations': ['CDG', 'ORY', 'BER'],
+            'start': '2027-01-01',
+            'end': '2027-01-10',
+            'min': 3,
+            'max': 5,
+            'roundtrip': True,
+            'alternate': True,
+            'openjaw': False,
+            'max_price': 100,
+        }
+        full_norm, full_tasks = app.plan(p)
+        self.assertEqual(len(full_tasks), 468)
+        self.assertFalse(full_norm.get('split_only', False))
+
+        est_full = app.estimate(p)
+        self.assertEqual(est_full['tasks'], 468)
+        self.assertEqual(est_full['fast_tasks'], 198)
+
+        fast_norm, fast_tasks = app.plan(dict(p, split_only=True))
+        self.assertTrue(fast_norm['split_only'])
+        self.assertEqual(len(fast_tasks), 198)
+        self.assertTrue(all(t[3] == '' for t in fast_tasks))
+
+        ow_norm, ow_tasks = app.plan(dict(p, roundtrip=False, split_only=True))
+        self.assertFalse(ow_norm['split_only'])
+        self.assertEqual(len(ow_tasks), 90)
+
+    def test_strided_two_phase_schedule_Prioritizes_oneways_and_spreads_dates(self):
+        p = {
+            'origins': ['TRN', 'MXP'],
+            'destinations': ['CDG', 'BER'],
+            'start': '2027-01-01',
+            'end': '2027-01-10',
+            'min': 3,
+            'max': 5,
+            'roundtrip': True,
+            'alternate': False,
+            'openjaw': False,
+        }
+        _, tasks = app.plan(p)
+        # After the initial 3-task probe, ALL one-way tasks come before the remaining round-trip tasks.
+        tail = tasks[3:]
+        first_rt_in_tail = next(idx for idx, t in enumerate(tail) if t[3] != '')
+        self.assertTrue(all(t[3] != '' for t in tail[first_rt_in_tail:]))
+        # Early outbound tasks sample mid-window dates (e.g. Jan 6) long before linear end-of-phase.
+        early_out_dates = [t[2] for t in tasks[:25] if t[3] == '' and t[0] in ('TRN', 'MXP')]
+        self.assertIn('2027-01-06', early_out_dates)
+
 
 if __name__ == '__main__':
     unittest.main()

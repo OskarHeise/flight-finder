@@ -30,12 +30,29 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
 
 def benchmark_search_queue(params: dict) -> None:
     _, tasks = app.plan(params)
-    payload = (app.ROOT / 'tests/fixtures/no-results.json').read_text(encoding='utf8')
-    html = '<script class="ds:1">AF_initDataCallback({key:"ds:1",data:' + payload + ',sideChannel:{}});</script>'
+    template = json.loads((app.ROOT / 'tests/fixtures/no-results.json').read_text(encoding='utf8'))
+    html_by_tfs = {}
+    for o, d, day, ret in tasks:
+        legs = [app.FlightQuery(date=day, from_airport=o, to_airport=d)]
+        if ret:
+            legs.append(app.FlightQuery(date=ret, from_airport=d, to_airport=o))
+        q = app.create_query(
+            flights=legs,
+            currency='EUR',
+            language='en',
+            trip='round-trip' if ret else 'one-way',
+            hide_separate_and_self_transfer=True,
+        )
+        data = json.loads(json.dumps(template))
+        data[1] = [[o, d], [d, o]] if ret else [[o, d]]
+        html_by_tfs[q.params()['tfs']] = (
+            '<script class="ds:1">AF_initDataCallback({key:"ds:1",data:' + json.dumps(data) + ',sideChannel:{}});</script>'
+        )
 
     def slow_response(*args, **kwargs):
         time.sleep(0.25)
-        return SimpleNamespace(status_code=200, text=html)
+        tfs = (kwargs.get('params') or {}).get('tfs')
+        return SimpleNamespace(status_code=200, text=html_by_tfs[tfs])
 
     for warm in (False, True):
         if warm:
@@ -57,11 +74,13 @@ def benchmark_search_queue(params: dict) -> None:
                 while (meta := app.load_meta(sid))['status'] == 'running' and time.perf_counter() - begin < 30:
                     time.sleep(0.005)
                 elapsed = time.perf_counter() - begin
+                view = app.public(sid)
                 assert meta['status'] == 'complete' and meta['done'] == len(tasks), meta
                 assert meta['cached'] == (len(tasks) if warm else 0)
-                assert client.return_value.get.call_count == len(tasks) - meta['cached']
-                print(f'Search queue ({len(tasks)} tasks, {meta["cached"]} cached, '
-                      f'250 ms simulated latency, 40 ms pacing): {elapsed:.3f} s')
+                expected_http = view['verified_tasks'] - view['cached']
+                assert client.return_value.get.call_count == expected_http, (client.return_value.get.call_count, view)
+                print(f'Search queue ({len(tasks)} tasks, {meta["cached"]} cached, {view["superfluous_tasks"]} superfluous, '
+                      f'{view["http_requests"]} HTTP, 250 ms simulated latency, 40 ms pacing): {elapsed:.3f} s')
             finally:
                 stop.set()
                 app.wake_worker()

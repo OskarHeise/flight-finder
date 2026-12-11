@@ -13,6 +13,88 @@ import app
 import test_engine
 
 REF_TODAY = dt.date(2026, 6, 1)
+_NO_RESULTS_TEMPLATE = json.loads(Path('tests/fixtures/no-results.json').read_text(encoding='utf8'))
+_FLIGHT_GROUPS_TEMPLATE = json.loads(Path('tests/fixtures/flight-groups.json').read_text(encoding='utf8'))
+
+
+def _no_results_html(origin: str, destination: str, *, roundtrip: bool = False) -> str:
+    data = json.loads(json.dumps(_NO_RESULTS_TEMPLATE))
+    data[1] = [[origin, destination], [destination, origin]] if roundtrip else [[origin, destination]]
+    return (
+        '<html><script class="ds:1">AF_initDataCallback({key: "ds:1", data:'
+        + json.dumps(data)
+        + ', sideChannel: {}});</script></html>'
+    )
+
+
+def _flight_html(
+    origin: str,
+    destination: str,
+    dep_date: str,
+    prices: list[int | None],
+    *,
+    roundtrip: bool = False,
+    bad_extra_row: bool = False,
+) -> str:
+    data = json.loads(json.dumps(_FLIGHT_GROUPS_TEMPLATE))
+    data[1] = [[origin, destination], [destination, origin]] if roundtrip else [[origin, destination]]
+    template_row = data[2][0][0]
+    y, m, d = map(int, dep_date.split('-'))
+    rows = []
+    for idx, price in enumerate(prices):
+        row = json.loads(json.dumps(template_row))
+        seg = row[0][2][0]
+        seg[3] = origin
+        seg[6] = destination
+        seg[8] = [8 + idx, 0]
+        seg[10] = [10 + idx, 0]
+        seg[20] = [y, m, d]
+        seg[21] = [y, m, d]
+        row[0][3] = origin
+        row[0][4] = [y, m, d]
+        row[0][6] = destination
+        row[0][7] = [y, m, d]
+        if price is None:
+            row[1] = [[], 'unpriced-tok']
+        else:
+            row[1] = [[None, price], f'tok-{idx}']
+        rows.append(row)
+    if bad_extra_row:
+        bad = json.loads(json.dumps(template_row))
+        bad[1] = [['EUR', 'bad'], 'bad-tok']
+        data[3] = [[bad]]
+    else:
+        data[3] = None
+    data[2] = [rows] if rows else None
+    return (
+        '<html><script class="ds:1">AF_initDataCallback({key: "ds:1", data:'
+        + json.dumps(data)
+        + ', sideChannel: {}});</script></html>'
+    )
+
+
+def _tfs_to_task_map(tasks) -> dict[str, tuple[str, str, str, str]]:
+    mapping = {}
+    for o, d, day, ret in tasks:
+        legs = [app.FlightQuery(date=day, from_airport=o, to_airport=d)]
+        if ret:
+            legs.append(app.FlightQuery(date=ret, from_airport=d, to_airport=o))
+        q = app.create_query(
+            flights=legs,
+            currency='EUR',
+            language='en',
+            trip='round-trip' if ret else 'one-way',
+            hide_separate_and_self_transfer=True,
+        )
+        mapping[q.params()['tfs']] = (o, d, day, ret)
+    return mapping
+
+
+def _tfs_to_no_results_map(tasks) -> dict[str, str]:
+    return {
+        tfs: _no_results_html(o, d, roundtrip=bool(ret))
+        for tfs, (o, d, _, ret) in _tfs_to_task_map(tasks).items()
+    }
 
 
 def _reference_combine(j: dict) -> list[dict]:
@@ -229,11 +311,7 @@ class PerformanceTests(unittest.TestCase):
         task = app.load(i)['tasks'][0]
         entered = threading.Event()
         release = threading.Event()
-        fixture_html = (
-            '<html><script class="ds:1">AF_initDataCallback({key: "ds:1", data:'
-            + Path('tests/fixtures/no-results.json').read_text(encoding='utf8')
-            + ', sideChannel: {}});</script></html>'
-        )
+        fixture_html = _no_results_html(task[0], task[1], roundtrip=bool(task[3]))
         observed_in_flight = []
 
         def fake_get(*args, **kwargs):
@@ -472,21 +550,18 @@ class PerformanceTests(unittest.TestCase):
 
     def test_global_rate_limiter_enforces_minimum_interval(self):
         timestamps = []
-        fixture_html = (
-            '<html><script class="ds:1">AF_initDataCallback({key: "ds:1", data:'
-            + Path('tests/fixtures/no-results.json').read_text(encoding='utf8')
-            + ', sideChannel: {}});</script></html>'
-        )
-
-        def fake_get(*args, **kwargs):
-            timestamps.append(time.monotonic())
-            return SimpleNamespace(status_code=200, text=fixture_html)
-
         tasks = [
             ('VCE', 'BCN', '2026-07-01', ''),
             ('VCE', 'MAD', '2026-07-01', ''),
             ('VCE', 'LIS', '2026-07-01', ''),
         ]
+        html_by_tfs = _tfs_to_no_results_map(tasks)
+
+        def fake_get(*args, **kwargs):
+            timestamps.append(time.monotonic())
+            tfs = (kwargs.get('params') or {}).get('tfs')
+            return SimpleNamespace(status_code=200, text=html_by_tfs[tfs])
+
         with patch.object(app, 'REQUEST_INTERVAL', 0.12), patch.object(app, 'Client') as client:
             client.return_value.get.side_effect = fake_get
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
@@ -500,9 +575,7 @@ class PerformanceTests(unittest.TestCase):
     def test_incomplete_page_recovers_once_and_counts_only_the_valid_response(self):
         sid = app.create(dict(self.p, roundtrip=False))['id']
         task = app.load(sid)['tasks'][0]
-        payload = Path('tests/fixtures/no-results.json').read_text(encoding='utf8')
-        pages = iter(['<title>Google Flights</title>',
-                      '<script class="ds:1">AF_initDataCallback({key:"ds:1",data:' + payload + '});</script>'])
+        pages = iter(['<title>Google Flights</title>', _no_results_html(task[0], task[1])])
         launches = []
 
         def respond(*args, **kwargs):
@@ -531,8 +604,8 @@ class PerformanceTests(unittest.TestCase):
         ]
         for status, url, body, expected_calls in responses:
             with self.subTest(status=status, url=url, body=body), patch.object(app, 'source_pause_until', 0), \
-                    patch.object(app, 'INCOMPLETE_PAGE_PAUSE', 0), patch.object(app, 'REQUEST_INTERVAL', 0), \
-                    patch.object(app, 'Client') as client:
+                    patch.object(app, 'source_recovery_until', 0), patch.object(app, 'INCOMPLETE_PAGE_PAUSE', 0), \
+                    patch.object(app, 'REQUEST_INTERVAL', 0), patch.object(app, 'Client') as client:
                 sid = app.create(self.p)['id']
                 task = app.load(sid)['tasks'][0]
                 client.return_value.get.return_value = SimpleNamespace(status_code=status, url=url, text=body)
@@ -850,6 +923,761 @@ class PerformanceTests(unittest.TestCase):
         latencies_ms.sort()
         p95_ms = latencies_ms[int(len(latencies_ms) * 0.95) - 1]
         self.assertLessEqual(p95_ms, 100.0, f'Expected p95 <= 100ms, got {p95_ms:.2f}ms')
+
+    def test_price_guided_roundtrip_dispatch_prioritizes_cheapest_viable_routes(self):
+        p = {
+            'origins': ['BGY', 'MXP'],
+            'destinations': ['ORY', 'CDG'],
+            'start': '2027-01-05',
+            'end': '2027-01-05',
+            'min': 3,
+            'max': 3,
+            'roundtrip': True,
+            'alternate': False,
+            'openjaw': False,
+        }
+        sid = app.create(p)['id']
+        doc = app.load(sid)
+        # Complete all one-way tasks: BGY<->ORY empty, BGY<->CDG expensive (350), MXP<->ORY cheap (65), MXP<->CDG mid (120).
+        ow_prices = {
+            ('BGY', 'CDG', '2027-01-05'): 150,
+            ('CDG', 'BGY', '2027-01-08'): 200,
+            ('MXP', 'ORY', '2027-01-05'): 25,
+            ('ORY', 'MXP', '2027-01-08'): 40,
+            ('MXP', 'CDG', '2027-01-05'): 50,
+            ('CDG', 'MXP', '2027-01-08'): 70,
+        }
+        for idx, t in enumerate(doc['tasks']):
+            if idx == 0:
+                # Mark initial probe task 0 done too so only Phase-2 roundtrips remain pending
+                app._complete_task(sid, idx, [], cached=False)
+            elif t[3] == '':
+                price = ow_prices.get((t[0], t[1], t[2]))
+                offers = [test_engine.make_offer(t[0], t[1], t[2], price)] if price else []
+                app._complete_task(sid, idx, offers, cached=False)
+
+        with app.db() as conn:
+            queued = list(app._next_tasks(conn, sid, []))
+        rt_pairs = [(task[0], task[1]) for _, task in queued]
+        # Cheapest viable MXP->ORY (65) first, then MXP->CDG (120), then BGY->CDG (350), and empty BGY->ORY last!
+        self.assertEqual(rt_pairs, [('MXP', 'ORY'), ('MXP', 'CDG'), ('BGY', 'CDG')])
+
+    def test_persistent_http_client_reused_across_queries_and_rotated_on_rate_limit(self):
+        tasks = [
+            ('VCE', 'BCN', '2026-07-01', ''),
+            ('VCE', 'MAD', '2026-07-01', ''),
+            ('VCE', 'LIS', '2026-07-01', ''),
+            ('VCE', 'OPO', '2026-07-01', ''),
+        ]
+        html_by_tfs = _tfs_to_no_results_map(tasks)
+        app._reset_http_client()
+        with patch.object(app, 'REQUEST_INTERVAL', 0), patch.object(app, 'Client') as client_cls:
+            inst1 = SimpleNamespace(get=lambda *a, **kw: SimpleNamespace(status_code=200, url='', text=html_by_tfs[kw['params']['tfs']]))
+            inst2 = SimpleNamespace(get=lambda *a, **kw: SimpleNamespace(status_code=429, url='', text=''))
+            inst3 = SimpleNamespace(get=lambda *a, **kw: SimpleNamespace(status_code=200, url='', text=html_by_tfs[kw['params']['tfs']]))
+            client_cls.side_effect = [inst1, inst2, inst3]
+
+            app.query(('VCE', 'BCN', '2026-07-01', ''))
+            app.query(('VCE', 'MAD', '2026-07-01', ''))
+            # Both valid queries reused inst1!
+            self.assertEqual(client_cls.call_count, 1)
+
+            # Force rotation and verify 429 triggers recovery pacing + session reset
+            app._reset_http_client()
+            with self.assertRaises(app.SourceResponseError):
+                app.query(('VCE', 'LIS', '2026-07-01', ''))
+            self.assertGreater(app.source_pause_until, 0)
+            with patch.object(app, 'source_pause_until', 0), patch.object(app, 'source_recovery_until', 0):
+                app.query(('VCE', 'OPO', '2026-07-01', ''))
+            self.assertEqual(client_cls.call_count, 3)
+
+    def test_adaptive_sliding_window_scales_up_during_sustained_volume(self):
+        self.assertEqual(app._adaptive_scale(10, 10), 1.0)
+        self.assertGreater(app._adaptive_scale(75, 75), 1.0)
+        self.assertGreater(app._adaptive_scale(130, 150), app._adaptive_scale(75, 75))
+        self.assertGreater(app._adaptive_scale(170, 300), app._adaptive_scale(130, 150))
+
+    def test_global_pause_stops_new_searches_serves_fresh_cache_and_saves_inflight(self):
+        p_a = dict(self.p, roundtrip=False, origins=['VCE', 'TSF'], destinations=['BCN'])
+        p_cached = dict(self.p, roundtrip=False, origins=['MXP'], destinations=['MAD'])
+        p_mixed = dict(self.p, roundtrip=False, origins=['LIN', 'BGY'], destinations=['MAD'])
+
+        _, tasks_a = app.plan(p_a)
+        _, tasks_cached = app.plan(p_cached)
+        _, tasks_mixed = app.plan(p_mixed)
+
+        # Pre-seed fresh cache for p_cached (all) and 1 of 2 tasks for p_mixed.
+        now_wall = time.time()
+        with app.db() as conn, app._tx(conn):
+            for t in (tasks_cached[0], tasks_mixed[0]):
+                offer = test_engine.make_offer(t[0], t[1], t[2], 42)
+                conn.execute('INSERT OR REPLACE INTO cache VALUES (?, ?, ?)', (app.cache_key(t), now_wall, json.dumps([offer])))
+                conn.execute('INSERT OR REPLACE INTO cache_meta VALUES (?, ?, ?)', (app.cache_key(t), now_wall, app.OUTCOME_VERIFIED_OFFERS))
+
+        tfs_map = _tfs_to_task_map(tasks_a + tasks_cached + tasks_mixed)
+        inflight_entered = threading.Event()
+        inflight_release = threading.Event()
+        launched_tasks = []
+        launch_lock = threading.Lock()
+
+        def fake_get(*args, **kwargs):
+            task = tfs_map[kwargs['params']['tfs']]
+            with launch_lock:
+                launched_tasks.append(task)
+            if task == tasks_a[0]:
+                inflight_entered.set()
+                inflight_release.wait(timeout=3)
+                return SimpleNamespace(status_code=200, url='', text=_flight_html(task[0], task[1], task[2], [55]))
+            if task == tasks_a[1]:
+                return SimpleNamespace(status_code=429, url='', text='Too many requests', headers={'Retry-After': '120'})
+            return SimpleNamespace(status_code=200, url='', text=_no_results_html(task[0], task[1]))
+
+        sid_a = app.create(p_a)['id']
+        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0):
+            client.return_value.get.side_effect = fake_get
+            t0 = threading.Thread(target=app.run_task, args=(sid_a, 0, tasks_a[0]))
+            t0.start()
+            self.assertTrue(inflight_entered.wait(timeout=3))
+            # While task 0 is already in-flight, task 1 hits 429 -> global pause persisted.
+            app.run_task(sid_a, 1, tasks_a[1])
+            inflight_release.set()
+            t0.join(timeout=3)
+
+            # In-flight task 0 MUST still save its result even though search A is blocked!
+            view_a = app.public(sid_a)
+            self.assertEqual(view_a['status'], 'blocked')
+            self.assertEqual(view_a['done'], 1)
+            self.assertEqual(view_a['total_results'], 1)
+            self.assertEqual(view_a['best_price'], 55)
+            self.assertEqual(view_a['block_code'], 'rate_limit_429')
+            self.assertEqual(view_a['source_wait_source'], 'provider_retry_after')
+            self.assertGreaterEqual(view_a['source_wait_seconds'], 115)
+
+            calls_before_pause_searches = len(launched_tasks)
+            # Start worker during active global pause:
+            # 1) All-cached search completes with 0 HTTP launches.
+            # 2) Mixed search drains its cached task, launches 0 HTTP requests, and blocks with source_wait_seconds > 0.
+            # 3) Explicitly resumed search A stays 'running' waiting out the pause with 0 HTTP launches.
+            sid_cached = app.create(p_cached)['id']
+            sid_mixed = app.create(p_mixed)['id']
+            app.action(sid_a, 'resume')
+
+            stop = threading.Event()
+            w_thread = threading.Thread(target=app.worker, args=(stop,))
+            w_thread.start()
+            try:
+                deadline = time.monotonic() + 3
+                while (
+                    app.load_meta(sid_cached)['status'] == 'running'
+                    or app.load_meta(sid_mixed)['status'] == 'running'
+                ) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                time.sleep(0.1)
+            finally:
+                stop.set()
+                app.wake_worker()
+                w_thread.join(timeout=5)
+
+            self.assertEqual(len(launched_tasks), calls_before_pause_searches)
+            v_cached = app.public(sid_cached)
+            self.assertEqual((v_cached['status'], v_cached['cached'], v_cached['total_results'], v_cached['http_requests']), ('complete', 1, 1, 0))
+            v_mixed = app.public(sid_mixed)
+            self.assertEqual((v_mixed['status'], v_mixed['cached'], v_mixed['total_results'], v_mixed['http_requests']), ('blocked', 1, 1, 0))
+            self.assertGreaterEqual(v_mixed['source_wait_seconds'], 110)
+            self.assertEqual(app.load_meta(sid_a)['status'], 'running')
+
+    def test_69_of_168_with_3_offers_v1_migration_and_resume_never_repeats_done_keys(self):
+        # Exact user scenario: MXP/BGY/TRN/LIN -> PFO/LCA, 2027-02-18..2027-02-22, 3..4 nights, €100, 168 tasks (88 OW + 80 RT).
+        p = {
+            'origins': ['MXP', 'BGY', 'TRN', 'LIN'],
+            'destinations': ['PFO', 'LCA'],
+            'start': '2027-02-18',
+            'end': '2027-02-22',
+            'min': 3,
+            'max': 4,
+            'roundtrip': True,
+            'openjaw': False,
+            'alternate': False,
+            'max_price': 100.0,
+        }
+        norm, tasks = app.plan(p)
+        self.assertEqual(len(tasks), 168)
+        self.assertEqual(sum(1 for t in tasks if t[3] == ''), 88)
+        self.assertEqual(sum(1 for t in tasks if t[3] != ''), 80)
+        self.assertEqual(len(set(tasks)), 168)
+
+        # Build a genuine v1 SQLite database (PRAGMA user_version = 1) with 69/168 done, 3 offers <= €100, status='blocked'.
+        v1_conn = sqlite3.connect(self.test_db)
+        v1_conn.executescript(
+            """
+            CREATE TABLE searches (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                parameters_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                total_tasks INTEGER NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0,
+                cached INTEGER NOT NULL DEFAULT 0,
+                started_at REAL NOT NULL,
+                error TEXT,
+                revision INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE search_tasks (
+                search_id TEXT NOT NULL,
+                task_index INTEGER NOT NULL,
+                origin TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                dep_date TEXT NOT NULL,
+                ret_date TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                cached INTEGER NOT NULL DEFAULT 0,
+                completed_at REAL,
+                PRIMARY KEY (search_id, task_index)
+            );
+            CREATE TABLE search_offers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                search_id TEXT NOT NULL,
+                task_index INTEGER,
+                kind TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                dep_date TEXT NOT NULL,
+                ret_date TEXT NOT NULL,
+                price REAL NOT NULL,
+                stops INTEGER NOT NULL,
+                airlines_json TEXT NOT NULL,
+                url TEXT NOT NULL,
+                found_at TEXT NOT NULL,
+                flight_key TEXT NOT NULL,
+                dep_airport TEXT NOT NULL,
+                arr_airport TEXT NOT NULL,
+                dep_dt TEXT NOT NULL,
+                arr_dt TEXT NOT NULL,
+                segments_json TEXT NOT NULL
+            );
+            CREATE TABLE cache (key TEXT PRIMARY KEY, stamp REAL, data TEXT);
+            PRAGMA user_version = 1;
+            """
+        )
+        sid = 'real-blocked-69-168'
+        v1_conn.execute(
+            'INSERT INTO searches (id, parameters_json, status, total_tasks, done, cached, started_at, error, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (sid, json.dumps(norm), 'blocked', 168, 69, 0, time.time() - 300, 'Risposta Google non leggibile: formato dati non riconosciuto.', 69),
+        )
+        v1_conn.executemany(
+            'INSERT INTO search_tasks VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)',
+            [(sid, idx, t[0], t[1], t[2], t[3], 'done' if idx < 69 else 'pending') for idx, t in enumerate(tasks)],
+        )
+        preserved_offers = [
+            test_engine.make_offer('MXP', 'PFO', '2027-02-18', 79.0, kind='roundtrip', return_date='2027-02-21'),
+            test_engine.make_offer('BGY', 'PFO', '2027-02-19', 88.0, kind='roundtrip', return_date='2027-02-22'),
+            test_engine.make_offer('MXP', 'LCA', '2027-02-20', 95.0, kind='roundtrip', return_date='2027-02-24'),
+        ]
+        app._insert_offers(v1_conn, sid, preserved_offers, task_index=0)
+        v1_conn.commit()
+        v1_conn.close()
+
+        # Trigger automatic transactional v1 -> v2 migration.
+        with app.db() as conn:
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], app.SCHEMA_VERSION)
+        before = app.public(sid)
+        self.assertEqual((before['status'], before['done'], before['verified_tasks'], before['pending_tasks'], before['total_results']), ('blocked', 69, 69, 99, 3))
+        self.assertEqual(before['best_price'], 79.0)
+
+        done_keys = set(tasks[:69])
+        tfs_map = _tfs_to_task_map(tasks)
+        requested_keys = []
+
+        def fake_get(*args, **kwargs):
+            task = tfs_map[kwargs['params']['tfs']]
+            requested_keys.append(task)
+            o, d, day, ret = task
+            if (o, d, day, ret) == ('BGY', 'LCA', '2027-02-22', '2027-02-25'):
+                return SimpleNamespace(status_code=200, url='', text=_flight_html(o, d, day, [92], roundtrip=True))
+            return SimpleNamespace(status_code=200, url='', text=_no_results_html(o, d, roundtrip=bool(ret)))
+
+        app.action(sid, 'resume')
+        stop = threading.Event()
+        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0), patch.object(app, 'RECOVERY_INTERVAL', 0):
+            client.return_value.get.side_effect = fake_get
+            w_thread = threading.Thread(target=app.worker, args=(stop,))
+            w_thread.start()
+            try:
+                deadline = time.monotonic() + 10
+                while app.load_meta(sid)['status'] == 'running' and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            finally:
+                stop.set()
+                app.wake_worker()
+                w_thread.join(timeout=5)
+
+        after = app.public(sid)
+        self.assertEqual(after['status'], 'complete')
+        self.assertEqual(after['done'], 168)
+        self.assertEqual(after['pending_tasks'], 0)
+        self.assertEqual(after['deferred_tasks'], 0)
+        self.assertEqual(after['total_results'], 4)
+        self.assertEqual(after['best_price'], 79.0)
+        # NONE of the 69 already-completed keys may ever be repeated!
+        self.assertTrue(done_keys.isdisjoint(requested_keys))
+        self.assertEqual(len(requested_keys), len(set(requested_keys)))
+        self.assertLessEqual(len(requested_keys), 99)
+
+    def test_168_and_88_pruning_matches_exhaustive_counts_savings_and_warm_cache_replay(self):
+        base_p = {
+            'origins': ['MXP', 'BGY', 'TRN', 'LIN'],
+            'destinations': ['PFO', 'LCA'],
+            'start': '2027-02-18',
+            'end': '2027-02-22',
+            'min': 3,
+            'max': 4,
+            'roundtrip': True,
+            'openjaw': False,
+            'alternate': False,
+        }
+
+        def build_response(task):
+            o, d, day, ret = task
+            # Real priced outbound + return for MXP<->PFO on select days.
+            if (o, d, ret) == ('MXP', 'PFO', '') and day in ('2027-02-18', '2027-02-20'):
+                return _flight_html(o, d, day, [35])
+            if (o, d, ret) == ('PFO', 'MXP', '') and day in ('2027-02-21', '2027-02-23', '2027-02-24'):
+                return _flight_html(o, d, day, [40])
+            # BGY->LCA on Feb 19 has UNPRICED flight rows (must NOT prune LCA->BGY Feb 22/23!).
+            if (o, d, day, ret) == ('BGY', 'LCA', '2027-02-19', ''):
+                return _flight_html(o, d, day, [None])
+            # Even if PFO->LIN would have flights, LIN->PFO is confirmed_empty on all dates, so PFO->LIN is superfluous.
+            if (o, d, ret) == ('PFO', 'LIN', ''):
+                return _flight_html(o, d, day, [25])
+            # Roundtrip quote on LIN->PFO MUST still be discovered (one-way emptiness NEVER excludes A/R!).
+            if (o, d, day, ret) == ('LIN', 'PFO', '2027-02-18', '2027-02-21'):
+                return _flight_html(o, d, day, [85], roundtrip=True)
+            return _no_results_html(o, d, roundtrip=bool(ret))
+
+        for split_only, expected_total in ((False, 168), (True, 88)):
+            with self.subTest(split_only=split_only, total=expected_total):
+                p = dict(base_p, split_only=split_only)
+                _, tasks = app.plan(p)
+                self.assertEqual(len(tasks), expected_total)
+                tfs_map = _tfs_to_task_map(tasks)
+
+                # Clear cache between subtests.
+                with app.db() as conn, app._tx(conn):
+                    conn.execute('DELETE FROM cache')
+                    conn.execute('DELETE FROM cache_meta')
+
+                # 1. Exhaustive reference execution (every task queried directly, no pruning).
+                ref_offers = []
+                with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0):
+                    client.return_value.get.side_effect = lambda *a, **kw: SimpleNamespace(
+                        status_code=200, url='', text=build_response(tfs_map[kw['params']['tfs']])
+                    )
+                    for t in tasks:
+                        offers, _, _, _ = app._fetch_query_detailed(t)
+                        ref_offers.extend(offers)
+                expected_results = app.combine({'parameters': p, 'offers': ref_offers})
+
+                # Reset cache for cold pruned run.
+                with app.db() as conn, app._tx(conn):
+                    conn.execute('DELETE FROM cache')
+                    conn.execute('DELETE FROM cache_meta')
+
+                # 2. Cold pruned run through real worker().
+                sid = app.create(p)['id']
+                queried_cold = []
+                stop = threading.Event()
+                with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0):
+                    def fake_get_cold(*a, **kw):
+                        task = tfs_map[kw['params']['tfs']]
+                        queried_cold.append(task)
+                        return SimpleNamespace(status_code=200, url='', text=build_response(task))
+                    client.return_value.get.side_effect = fake_get_cold
+                    w_thread = threading.Thread(target=app.worker, args=(stop,))
+                    w_thread.start()
+                    try:
+                        deadline = time.monotonic() + 10
+                        while app.load_meta(sid)['status'] == 'running' and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                    finally:
+                        stop.set()
+                        app.wake_worker()
+                        w_thread.join(timeout=5)
+
+                view = app.public(sid, limit=100)
+                self.assertEqual(view['status'], 'complete')
+                self.assertEqual(view['done'], expected_total)
+                self.assertGreater(view['superfluous_tasks'], 0)
+                self.assertEqual(view['verified_tasks'] + view['superfluous_tasks'], expected_total)
+                self.assertEqual(view['http_requests'], len(queried_cold))
+                self.assertEqual(view['http_requests'], view['verified_tasks'])
+                self.assertLess(view['http_requests'], expected_total)
+
+                # Unpriced outbound BGY->LCA on Feb 19 MUST NOT have pruned LCA->BGY on Feb 22 or Feb 23!
+                self.assertIn(('LCA', 'BGY', '2027-02-22', ''), queried_cold)
+                self.assertIn(('LCA', 'BGY', '2027-02-23', ''), queried_cold)
+                # Confirmed-empty LIN->PFO MUST have pruned PFO->LIN returns!
+                self.assertNotIn(('PFO', 'LIN', '2027-02-21', ''), queried_cold)
+                # Superfluous keys MUST NOT be written as artificial empty rows in cache!
+                with app.db() as conn:
+                    self.assertIsNone(
+                        conn.execute('SELECT 1 FROM cache WHERE key = ?', (app.cache_key(('PFO', 'LIN', '2027-02-21', '')),)).fetchone()
+                    )
+                # Exact equality with exhaustive reference execution!
+                actual_results = app.combine(app.load(sid))
+                self.assertEqual(
+                    [(r['kind'], r['origin'], r['destination'], r['date'], r['return_date'], r['price']) for r in actual_results],
+                    [(r['kind'], r['origin'], r['destination'], r['date'], r['return_date'], r['price']) for r in expected_results],
+                )
+                if not split_only:
+                    # A/R quote on LIN->PFO was preserved despite empty LIN->PFO one-way!
+                    self.assertTrue(any(r['kind'] == 'roundtrip' and r['origin'] == 'LIN' and r['destination'] == 'PFO' for r in actual_results))
+
+                # 3. Warm-cache replay: 0 HTTP requests, same results, superfluous returns pruned again from cached confirmed_empty!
+                sid_warm = app.create(p)['id']
+                stop2 = threading.Event()
+                with patch.object(app, 'Client') as client_warm, patch.object(app, 'REQUEST_INTERVAL', 0):
+                    w_thread2 = threading.Thread(target=app.worker, args=(stop2,))
+                    w_thread2.start()
+                    try:
+                        deadline = time.monotonic() + 5
+                        while app.load_meta(sid_warm)['status'] == 'running' and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                    finally:
+                        stop2.set()
+                        app.wake_worker()
+                        w_thread2.join(timeout=5)
+                    client_warm.return_value.get.assert_not_called()
+
+                warm_view = app.public(sid_warm, limit=100)
+                self.assertEqual(warm_view['status'], 'complete')
+                self.assertEqual(warm_view['http_requests'], 0)
+                self.assertEqual(warm_view['superfluous_tasks'], view['superfluous_tasks'])
+                self.assertEqual(warm_view['cached'], view['verified_tasks'])
+                warm_results = app.combine(app.load(sid_warm))
+                self.assertEqual(
+                    [(r['kind'], r['origin'], r['destination'], r['date'], r['return_date'], r['price']) for r in warm_results],
+                    [(r['kind'], r['origin'], r['destination'], r['date'], r['return_date'], r['price']) for r in expected_results],
+                )
+
+    def test_pruning_edge_cases_overlapping_airports_no_compat_outbounds_and_multi_dependencies(self):
+        # 1. Overlapping airports: BCN is in both origins and destinations.
+        # BCN->VCE on 2026-07-04 is BOTH a return for VCE->BCN (Jul 1) AND an outbound leg itself (Jul 4 in Jul 1..Jul 5)!
+        p_overlap = {
+            'origins': ['VCE', 'BCN'],
+            'destinations': ['BCN', 'VCE'],
+            'start': '2026-07-01',
+            'end': '2026-07-05',
+            'min': 3,
+            'max': 3,
+            'roundtrip': True,
+            'split_only': True,
+            'openjaw': False,
+            'alternate': False,
+        }
+        sid_ov = app.create(p_overlap)['id']
+        doc_ov = app.load(sid_ov)
+        # Mark VCE->BCN on 2026-07-01 confirmed_empty.
+        idx_vce_bcn_1 = doc_ov['tasks'].index(('VCE', 'BCN', '2026-07-01', ''))
+        idx_bcn_vce_4 = doc_ov['tasks'].index(('BCN', 'VCE', '2026-07-04', ''))
+        app._complete_task(sid_ov, idx_vce_bcn_1, [], cached=False, outcome=app.OUTCOME_CONFIRMED_EMPTY)
+        with app.db() as conn:
+            sup, _, _ = app._analyze_split_dependencies(conn, sid_ov, p_overlap, [])
+        # BCN->VCE on Jul 4 serves as an outbound leg -> MUST NEVER be pruned!
+        self.assertNotIn(idx_bcn_vce_4, sup)
+
+        # 2. Multi-dependency (openjaw=True, alternate=True): PFO->MXP on Feb 21 depends on
+        # MXP->PFO, MXP->LCA, BGY->PFO, BGY->LCA on Feb 18.
+        p_multi = {
+            'origins': ['MXP', 'BGY'],
+            'destinations': ['PFO', 'LCA'],
+            'start': '2027-02-18',
+            'end': '2027-02-18',
+            'min': 3,
+            'max': 3,
+            'roundtrip': True,
+            'split_only': True,
+            'openjaw': True,
+            'alternate': True,
+        }
+        sid_m = app.create(p_multi)['id']
+        doc_m = app.load(sid_m)
+        idx_ret = doc_m['tasks'].index(('PFO', 'MXP', '2027-02-21', ''))
+        out_deps = [
+            doc_m['tasks'].index(('MXP', 'PFO', '2027-02-18', '')),
+            doc_m['tasks'].index(('MXP', 'LCA', '2027-02-18', '')),
+            doc_m['tasks'].index(('BGY', 'PFO', '2027-02-18', '')),
+            doc_m['tasks'].index(('BGY', 'LCA', '2027-02-18', '')),
+        ]
+        # Mark first 3 confirmed_empty, leave 4th with a real offer -> PFO->MXP MUST NOT be pruned!
+        for i in out_deps[:3]:
+            app._complete_task(sid_m, i, [], cached=False, outcome=app.OUTCOME_CONFIRMED_EMPTY)
+        app._complete_task(
+            sid_m,
+            out_deps[3],
+            [test_engine.make_offer('BGY', 'LCA', '2027-02-18', 30)],
+            cached=False,
+            outcome=app.OUTCOME_VERIFIED_OFFERS,
+        )
+        with app.db() as conn:
+            sup_m, _, _ = app._analyze_split_dependencies(conn, sid_m, p_multi, [])
+        self.assertNotIn(idx_ret, sup_m)
+        # Complete PFO->MXP and verify the real open-jaw+alternate split (BGY->LCA + PFO->MXP) is produced!
+        app._complete_task(
+            sid_m,
+            idx_ret,
+            [test_engine.make_offer('PFO', 'MXP', '2027-02-21', 45)],
+            cached=False,
+            outcome=app.OUTCOME_VERIFIED_OFFERS,
+        )
+        res_m = app.combine(app.load(sid_m))
+        self.assertEqual(len(res_m), 1)
+        self.assertEqual((res_m[0]['kind'], res_m[0]['price']), ('split', 75.0))
+
+        # 3. Absence of compatible outbounds: a return task whose date has NO compatible outbound in [start..end]
+        # must NEVER be vacuously pruned!
+        sid_nc = app.uuid.uuid4().hex
+        p_nc = dict(p_multi, openjaw=False, alternate=False)
+        orphan_ret = ('PFO', 'MXP', '2027-03-10', '')
+        app.save(dict(id=sid_nc, tasks=[orphan_ret], parameters=p_nc, done=0, cached=0, completed=[], status='running', offers=[], error=None))
+        with app.db() as conn:
+            sup_nc, _, _ = app._analyze_split_dependencies(conn, sid_nc, p_nc, [])
+        self.assertEqual(sup_nc, [])
+
+    def test_7996_tasks_two_overlapping_searches_fault_injection_resume_no_duplicates_and_p95(self):
+        # Controlled virtual clock: advances instantly on demand without real wall-clock sleeps.
+        class ControlledClock:
+            def __init__(self, wall_start: float, mono_start: float):
+                self._lock = threading.Lock()
+                self._wall = wall_start
+                self._mono = mono_start
+
+            def time(self) -> float:
+                with self._lock:
+                    return self._wall
+
+            def monotonic(self) -> float:
+                with self._lock:
+                    return self._mono
+
+            def advance(self, seconds: float) -> None:
+                with self._lock:
+                    self._wall += seconds
+                    self._mono += seconds
+
+        clock = ControlledClock(1780000000.0, 10000.0)
+        start = dt.date(2026, 6, 10)
+        p_big = {
+            'origins': ['VCE', 'TSF'],
+            'destinations': ['BCN', 'GRO'],
+            'start': start.isoformat(),
+            'end': (start + dt.timedelta(days=89)).isoformat(),
+            'min': 1,
+            'max': 20,
+            'roundtrip': True,
+            'openjaw': True,
+            'alternate': True,
+        }
+        p_overlap = {
+            'origins': ['VCE', 'TSF'],
+            'destinations': ['BCN'],
+            'start': start.isoformat(),
+            'end': (start + dt.timedelta(days=19)).isoformat(),
+            'min': 1,
+            'max': 10,
+            'roundtrip': True,
+            'openjaw': False,
+            'alternate': False,
+        }
+        _, tasks_big = app.plan(p_big)
+        _, tasks_overlap = app.plan(p_overlap)
+        self.assertEqual(len(tasks_big), 7996)
+
+        # Build fast lookup by tfs for all unique keys across both searches.
+        all_unique_tasks = list(dict.fromkeys(tasks_big + tasks_overlap))
+        tfs_map = _tfs_to_task_map(all_unique_tasks)
+
+        # Precompute minimal valid HTML responses by (origin, dest, roundtrip) and select offer keys.
+        empty_html_cache = {
+            (o, d, bool(ret)): _no_results_html(o, d, roundtrip=bool(ret))
+            for o, d, _, ret in all_unique_tasks
+        }
+        offer_keys = {
+            ('VCE', 'BCN', '2026-06-10', '2026-06-11'): 64,
+            ('VCE', 'BCN', '2026-06-10', ''): 29,
+            ('BCN', 'VCE', '2026-06-11', ''): 31,
+            ('TSF', 'GRO', '2026-06-15', '2026-06-20'): 72,
+        }
+        offer_html_cache = {
+            k: _flight_html(k[0], k[1], k[2], [price], roundtrip=bool(k[3]))
+            for k, price in offer_keys.items()
+        }
+
+        # Pick deterministic distinct keys for fault injection:
+        # 1) isolated structural error on 1 key (deferred, search continues!)
+        # 2) 2nd distinct key with same structural error (circuit breaker suspends!)
+        # 3) HTTP 429 with Retry-After=90 (global pause persisted in SQLite!)
+        fault_key_1 = tasks_big[10]
+        fault_key_2 = tasks_big[20]
+        rate_limit_key = tasks_big[30]
+        fault_state = {'s1': False, 's2': False, 'rl': False}
+        fault_lock = threading.Lock()
+        key_hits: dict[tuple, int] = {}
+        bad_schema_html = html_bad = (
+            '<html><script class="ds:1">AF_initDataCallback({key: "ds:1", data:'
+            + json.dumps([None, [['VCE', 'BCN']], 'bad-group', 'bad-group', None, None, None, [None, []]])
+            + ', sideChannel: {}});</script></html>'
+        )
+        first_offer_at = {'ts': None}
+
+        def build_bad_for(task):
+            o, d, _, ret = task
+            route = [[o, d], [d, o]] if ret else [[o, d]]
+            return (
+                '<html><script class="ds:1">AF_initDataCallback({key: "ds:1", data:'
+                + json.dumps([None, route, 'bad-group', 'bad-group', None, None, None, [None, []]])
+                + ', sideChannel: {}});</script></html>'
+            )
+
+        def simulated_get(*args, **kwargs):
+            task = tfs_map[kwargs['params']['tfs']]
+            with fault_lock:
+                key_hits[task] = key_hits.get(task, 0) + 1
+                if task == fault_key_1 and not fault_state['s1']:
+                    fault_state['s1'] = True
+                    return SimpleNamespace(status_code=200, url='', text=build_bad_for(task))
+                if task == fault_key_2 and not fault_state['s2']:
+                    fault_state['s2'] = True
+                    return SimpleNamespace(status_code=200, url='', text=build_bad_for(task))
+                if task == rate_limit_key and not fault_state['rl']:
+                    fault_state['rl'] = True
+                    return SimpleNamespace(status_code=429, url='', text='Too many requests', headers={'Retry-After': '90'})
+            if task in offer_html_cache:
+                if first_offer_at['ts'] is None:
+                    first_offer_at['ts'] = time.perf_counter()
+                return SimpleNamespace(status_code=200, url='', text=offer_html_cache[task])
+            return SimpleNamespace(status_code=200, url='', text=empty_html_cache[(task[0], task[1], bool(task[3]))])
+
+        # Fast lightweight parse wrapper for the 7,996 bulk no-results pages while still running real parse_flights_outcome on offers & faults!
+        real_parse_outcome = app.parse_flights_outcome
+        fast_empty_set = set(empty_html_cache.values())
+
+        def fast_or_real_parse(html_text, **kwargs):
+            if html_text in fast_empty_set:
+                key = (
+                    kwargs.get('expected_origin') or '',
+                    kwargs.get('expected_destination') or '',
+                    kwargs.get('expected_date') or '',
+                    kwargs.get('expected_return_date') or '',
+                )
+                diag = app.SourceDiagnostic(outcome=app.OUTCOME_CONFIRMED_EMPTY, code='confirmed_empty_marker', attempt=kwargs.get('attempt', 1), key=key)
+                return app.SourceParseResult(outcome=app.OUTCOME_CONFIRMED_EMPTY, flights=[], diagnostic=diag, confirmed_empty=True, route_verified=True)
+            return real_parse_outcome(html_text, **kwargs)
+
+        with patch.object(app.time, 'time', side_effect=clock.time), \
+                patch.object(app.time, 'monotonic', side_effect=clock.monotonic), \
+                patch.object(app, 'parse_flights_outcome', side_effect=fast_or_real_parse), \
+                patch.object(app, 'REQUEST_INTERVAL', 0), \
+                patch.object(app, 'RECOVERY_INTERVAL', 0), \
+                patch.object(app, 'Client') as client:
+            client.return_value.get.side_effect = simulated_get
+
+            t_start = time.perf_counter()
+            sid_big = app.create(p_big)['id']
+            sid_ov = app.create(p_overlap)['id']
+            stop = threading.Event()
+            w_thread = threading.Thread(target=app.worker, args=(stop,))
+            w_thread.start()
+            progress_latencies_ms = []
+            try:
+                # Phase A: Wait until the 2nd distinct structural error suspends both searches.
+                deadline = time.perf_counter() + 15
+                while app.load_meta(sid_big)['status'] == 'running' and time.perf_counter() < deadline:
+                    t0 = time.perf_counter()
+                    app.get(sid_big, page=1)
+                    progress_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                    time.sleep(0.01)
+
+                blocked_struct = app.public(sid_big)
+                self.assertEqual(blocked_struct['status'], 'blocked')
+                self.assertIn('structural_error_threshold', blocked_struct['block_code'] or '')
+                self.assertEqual(blocked_struct['deferred_tasks'], 2)
+                self.assertGreater(blocked_struct['done'], 0)
+                done_before_struct_resume = set(app.load(sid_big)['completed'])
+
+                # Resume both searches after structural threshold.
+                app.action(sid_big, 'resume')
+                app.action(sid_ov, 'resume')
+
+                # Phase B: Wait until HTTP 429 triggers global pause.
+                deadline = time.perf_counter() + 15
+                while app.load_meta(sid_big)['status'] == 'running' and time.perf_counter() < deadline:
+                    t0 = time.perf_counter()
+                    app.get(sid_big, page=1)
+                    progress_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                    time.sleep(0.01)
+
+                blocked_429 = app.public(sid_big)
+                self.assertEqual(blocked_429['status'], 'blocked')
+                self.assertEqual(blocked_429['block_code'], 'rate_limit_429')
+                self.assertGreaterEqual(blocked_429['source_wait_seconds'], 85)
+                self.assertEqual(app.load_meta(sid_ov)['status'], 'blocked')
+
+                # Resume explicitly during active pause -> ZERO new HTTP calls while controlled clock < paused_until!
+                hits_during_pause_start = sum(key_hits.values())
+                app.action(sid_big, 'resume')
+                app.action(sid_ov, 'resume')
+                time.sleep(0.15)
+                self.assertEqual(sum(key_hits.values()), hits_during_pause_start)
+
+                # Advance controlled clock past Retry-After=90 -> both searches finish completely!
+                clock.advance(95.0)
+                app.wake_worker()
+                app._notify_rate_waiters()
+
+                deadline = time.perf_counter() + 30
+                while (
+                    app.load_meta(sid_big)['status'] == 'running'
+                    or app.load_meta(sid_ov)['status'] == 'running'
+                ) and time.perf_counter() < deadline:
+                    t0 = time.perf_counter()
+                    app.get(sid_big, page=1)
+                    progress_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                    time.sleep(0.015)
+            finally:
+                stop.set()
+                app.wake_worker()
+                app._notify_rate_waiters()
+                w_thread.join(timeout=10)
+
+        final_big = app.public(sid_big, limit=20)
+        final_ov = app.public(sid_ov, limit=20)
+        self.assertEqual((final_big['status'], final_big['done'], final_big['pending_tasks'], final_big['deferred_tasks']), ('complete', 7996, 0, 0))
+        self.assertEqual((final_ov['status'], final_ov['done'], final_ov['pending_tasks'], final_ov['deferred_tasks']), ('complete', len(tasks_overlap), 0, 0))
+        self.assertGreater(final_big['total_results'], 0)
+        self.assertEqual(final_big['best_price'], 60.0)  # 29 + 31 split on Jun 10-11
+        self.assertGreater(final_ov['cached'], 0)  # Overlapping search benefited from shared cache!
+        self.assertGreater(final_big['superfluous_tasks'], 0)  # Confirmed-empty dates pruned return legs!
+
+        # Verify ZERO duplicate offers and ZERO duplicate hits on non-fault keys!
+        for task, hits in key_hits.items():
+            if task in (fault_key_1, fault_key_2, rate_limit_key):
+                self.assertLessEqual(hits, 2, f'Fault key {task} retried too many times: {hits}')
+            else:
+                self.assertEqual(hits, 1, f'Non-fault key {task} executed {hits} times (expected 1)')
+        # Concluded keys before resume remained concluded without duplicates.
+        self.assertTrue(done_before_struct_resume.issubset(set(app.load(sid_big)['completed'])))
+
+        # Verify p95 progress read latency and time to first offer.
+        for _ in range(max(0, 30 - len(progress_latencies_ms))):
+            t0 = time.perf_counter()
+            app.get(sid_big, page=1)
+            progress_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+        progress_latencies_ms.sort()
+        p95_progress_ms = progress_latencies_ms[int(len(progress_latencies_ms) * 0.95) - 1]
+        self.assertIsNotNone(first_offer_at['ts'])
+        first_offer_ms = (first_offer_at['ts'] - t_start) * 1000.0
+        self.assertLess(p95_progress_ms, 100.0, f'Progress read p95 too high: {p95_progress_ms:.2f} ms')
+        self.assertGreaterEqual(first_offer_ms, 0.0)
 
 
 if __name__ == '__main__':

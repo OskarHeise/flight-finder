@@ -94,6 +94,7 @@ function params() {
     roundtrip,
     alternate: roundtrip ? $('alternate').checked : false,
     openjaw: roundtrip ? $('openjaw').checked : false,
+    split_only: roundtrip ? $('splitOnly').checked : false,
     max_price: $('budget').value.trim().replace(',', '.') || null,
   };
 }
@@ -104,7 +105,7 @@ function mode(value) {
   $('one').classList.toggle('active', !roundtrip);
   $('round').setAttribute('aria-pressed', roundtrip);
   $('one').setAttribute('aria-pressed', !roundtrip);
-  $('stay').hidden = $('options').hidden = !roundtrip;
+  $('stay').hidden = $('fastMode').hidden = $('options').hidden = !roundtrip;
 }
 
 $('round').onclick = () => mode(true);
@@ -147,13 +148,26 @@ async function estimate(explicitParams) {
   const seq = ++estimateSeq;
   const e = await api('estimate', payload);
   if (seq === estimateSeq) {
+    const fastHint =
+      e.fast_tasks && e.fast_tasks < e.tasks
+        ? ' (' + e.fast_tasks.toLocaleString('it-IT') + ' con Ricerca rapida)'
+        : '';
+    const pauseHint =
+      e.source_wait_seconds > 0
+        ? ' · pausa fonte attiva (' +
+          duration(e.source_wait_seconds) +
+          (e.source_wait_source === 'provider_retry_after' ? ', Retry-After' : ', pausa interna') +
+          ')'
+        : '';
     $('estimateText').textContent =
       e.tasks.toLocaleString('it-IT') +
       ' richieste · ' +
       e.cached +
       ' in cache · minimo ' +
       duration(e.minimum_seconds) +
-      ' + risposta della fonte';
+      ' (limite interno) + risposta della fonte' +
+      fastHint +
+      pauseHint;
   }
   return e;
 }
@@ -166,6 +180,13 @@ $('estimate').onclick = () => {
   formError();
   return estimate().catch(formError);
 };
+
+for (const id of ['splitOnly', 'alternate', 'openjaw']) {
+  $(id).onchange = () => {
+    formError();
+    estimate().catch(formError);
+  };
+}
 
 function segments(x) {
   if (!x.segments?.length) return '';
@@ -194,10 +215,114 @@ function card(x) {
     .join('')}${rt ? '<p>Prezzo A/R mostrato dalla fonte per questa andata; orario e volo di ritorno da selezionare.</p>' : ''}${split ? '<p>Due acquisti distinti. Trasferimenti tra aeroporti ed extra esclusi.</p>' : ''}<p>Rilevato ${new Date(x.found_at).toLocaleString('it-IT')} · bagagli da verificare</p></div><div><div class="price">${rt ? 'da ' : ''}${money(x.price)}<small>${rt ? 'quotazione A/R' : 'totale per 1 adulto'}</small></div><div class="links">${links}</div></div></article>`;
 }
 
+let externalSearchId;
+let externalParameters;
+
+function updateExternalLinks() {
+  const p = externalParameters;
+  const origin = $('externalOrigin').value;
+  const destination = $('externalDestination').value;
+  const day = $('externalDate').value;
+  const nights = Number($('externalNights').value);
+  const links = $('externalLinks');
+  links.innerHTML = '';
+  if (!p || origin === destination || !p.origins.includes(origin) || !p.destinations.includes(destination)
+      || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day < $('externalDate').min || day > p.end) return;
+  let returning = '';
+  const backFrom = p.openjaw ? $('externalBackFrom').value : destination;
+  const backTo = p.alternate ? $('externalBackTo').value : origin;
+  if (p.roundtrip !== false) {
+    if (!Number.isInteger(nights) || nights < p.min || nights > p.max) return;
+    if (backFrom === backTo || !p.destinations.includes(backFrom) || !p.origins.includes(backTo)) return;
+    const d = new Date(day + 'T12:00:00');
+    if (Number.isNaN(d.getTime())) return;
+    d.setDate(d.getDate() + nights);
+    returning = iso(d);
+  }
+  const link = (a, b, departure, back, label) => {
+    const dates = back ? `${departure}/${back}` : departure;
+    const href = `https://www.kayak.it/flights/${encodeURIComponent(a)}-${encodeURIComponent(b)}/${dates}/1adults?sort=price_a`;
+    return `<a href="${href}" target="_blank" rel="noopener noreferrer">${label} ↗</a>`;
+  };
+  links.innerHTML = returning && (p.split_only || backFrom !== destination || backTo !== origin)
+    ? link(origin, destination, day, '', 'Apri andata') + link(backFrom, backTo, returning, '', 'Apri ritorno')
+    : link(origin, destination, day, returning, 'Apri ricerca');
+}
+
+function showExternalSearch(j) {
+  if (externalSearchId === null) return;
+  const p = j.parameters;
+  const panel = $('externalSearch');
+  panel.hidden = !p?.origins?.length || !p?.destinations?.length || !p.start || !p.end
+    || p.end < iso(new Date())
+    || (j.status !== 'blocked' && !(j.status === 'running' && j.source_wait_seconds > 0));
+  if (panel.hidden || externalSearchId === j.id) return;
+  externalSearchId = j.id;
+  fillExternalSearch(p);
+}
+
+function fillExternalSearch(p) {
+  externalParameters = p;
+  for (const [id, codes] of [
+    ['externalOrigin', p.origins], ['externalDestination', p.destinations],
+    ['externalBackFrom', p.destinations], ['externalBackTo', p.origins],
+  ]) {
+    $(id).innerHTML = codes.map(code => `<option value="${esc(code)}">${esc(code)}</option>`).join('');
+  }
+  $('externalOrigin').value = p.origins.find(o => p.destinations.some(d => d !== o));
+  $('externalDestination').value = p.destinations.find(d => d !== $('externalOrigin').value);
+  $('externalBackFrom').value = $('externalDestination').value;
+  $('externalBackTo').value = $('externalOrigin').value;
+  $('externalBackFromField').hidden = p.roundtrip === false || !p.openjaw;
+  $('externalBackToField').hidden = p.roundtrip === false || !p.alternate;
+  const firstDay = [p.start, iso(new Date())].sort().at(-1);
+  Object.assign($('externalDate'), { min: firstDay, max: p.end, value: firstDay });
+  $('externalStay').hidden = p.roundtrip === false;
+  Object.assign($('externalNights'), { min: p.min ?? 1, max: p.max ?? 1, value: p.min ?? 1 });
+  const panel = $('externalSearch');
+  panel.hidden = false;
+  panel.open = true;
+  updateExternalLinks();
+}
+
+$('searchExternal').onclick = () => {
+  const p = params();
+  formError();
+  if (![...p.origins, ...p.destinations].every(code => /^[A-Z]{3}$/.test(code))
+      || !p.origins.some(o => p.destinations.some(d => o !== d))) {
+    formError(new Error('Seleziona aeroporti di partenza e arrivo diversi.'));
+    return;
+  }
+  if (!p.start || !p.end || p.end < p.start || p.end < iso(new Date())) {
+    formError(new Error('Controlla le date di partenza.'));
+    return;
+  }
+  if (p.roundtrip && (!Number.isInteger(p.min) || !Number.isInteger(p.max) || p.min < 1 || p.max > 90 || p.min > p.max)) {
+    formError(new Error('Scegli un soggiorno da 1 a 90 notti.'));
+    return;
+  }
+  externalSearchId = null;
+  fillExternalSearch(p);
+  $('externalSearch').scrollIntoView({ block: 'center' });
+};
+
+for (const id of ['externalDate', 'externalNights', 'externalBackFrom', 'externalBackTo']) {
+  $(id).onchange = updateExternalLinks;
+}
+$('externalOrigin').onchange = () => {
+  $('externalBackTo').value = $('externalOrigin').value;
+  updateExternalLinks();
+};
+$('externalDestination').onchange = () => {
+  $('externalBackFrom').value = $('externalDestination').value;
+  updateExternalLinks();
+};
+
 let pollSeq = 0;
 let activePollKey = null;
 let lastStatus = null;
 let lastInFlight = 0;
+let lastSourceWait = 0;
 let pollFailed = false;
 let lastRender = '';
 let lastRenderedView = '';
@@ -213,10 +338,14 @@ function applyJobView(j, viewId, viewPage, viewDirect) {
   lastRenderedRevision = rev;
 
   const inFlight = Number(j.in_flight || 0);
+  const waitSec = Number(j.source_wait_seconds || 0);
   const inFlightNote = inFlight > 0 ? ` · ${inFlight} in volo` : '';
-  const statusLabel = j.status === 'running' && j.source_wait_seconds > 0
-    ? 'Attesa della fonte · ripresa tra ' + duration(j.source_wait_seconds)
-    : states[j.status] || j.status;
+  const waitKind = j.source_wait_source === 'provider_retry_after' ? 'Retry-After fonte' : 'pausa interna';
+  const statusLabel = j.status === 'running' && waitSec > 0
+    ? 'Attesa della fonte · ripresa tra ' + duration(waitSec)
+    : j.status === 'blocked' && waitSec > 0
+      ? (states[j.status] || j.status) + ' · attesa ' + duration(waitSec) + ' (' + waitKind + ')'
+      : states[j.status] || j.status;
   $('status').textContent =
     statusLabel +
     ' · ' +
@@ -233,6 +362,7 @@ function applyJobView(j, viewId, viewPage, viewDirect) {
   const statusChanged = lastStatus !== null && lastStatus !== j.status;
   lastStatus = j.status;
   lastInFlight = inFlight;
+  lastSourceWait = waitSec;
   pollFailed = false;
 
   $('bestPrice').textContent = j.best_price == null ? '—' : money(j.best_price);
@@ -249,8 +379,52 @@ function applyJobView(j, viewId, viewPage, viewDirect) {
         ? duration(j.eta_seconds)
         : inFlight > 0
           ? 'In chiusura'
-          : 'In pausa';
-  $('error').textContent = j.error || '';
+          : waitSec > 0
+            ? 'Attesa ' + duration(waitSec)
+            : 'In pausa';
+  $('error').textContent = j.error || (j.status === 'blocked' ? j.block_reason || '' : '');
+
+  const hasBreakdown =
+    j.verified_tasks != null ||
+    j.superfluous_tasks != null ||
+    j.deferred_tasks != null ||
+    j.pending_tasks != null ||
+    j.http_requests != null ||
+    j.block_code != null ||
+    waitSec > 0;
+  if (hasBreakdown) {
+    const verified = Number(j.verified_tasks ?? j.done ?? 0);
+    const superfluous = Number(j.superfluous_tasks ?? 0);
+    const deferred = Number(j.deferred_tasks ?? 0);
+    const pending = Number(j.pending_tasks ?? Math.max(0, (j.total_tasks || 0) - (j.done || 0) - deferred));
+    const httpRequests = Number(j.http_requests ?? 0);
+    const cached = Number(j.cached ?? 0);
+    const parts = [
+      `Verificate: ${verified}`,
+      `Superflue: ${superfluous}`,
+      `Differite: ${deferred}`,
+      `Pendenti: ${pending}`,
+      `HTTP effettive (inclusi retry): ${httpRequests}`,
+      `Cache: ${cached}`,
+    ];
+    if (j.block_code && (j.status === 'blocked' || waitSec > 0)) {
+      parts.push(`Motivo: ${j.block_code}`);
+    }
+    if (waitSec > 0) {
+      parts.push(
+        j.source_wait_source === 'provider_retry_after'
+          ? `Attesa comunicata dalla fonte (Retry-After): ${duration(waitSec)}`
+          : `Pausa interna: ${duration(waitSec)}`
+      );
+    }
+    if (j.partial_results && j.status !== 'complete') {
+      parts.push('Risultati parziali salvati: Riprendi verifica solo le chiavi rimaste');
+    }
+    $('taskDetails').textContent = parts.join(' · ');
+  } else {
+    $('taskDetails').textContent = '';
+  }
+
   $('coverage').textContent = j.partial_coverage
     ? j.partial_coverage_reason ||
       `Copertura parziale: escluse ${j.uncertain_excluded || 0} combinazioni con ordine temporale incerto.`
@@ -259,6 +433,7 @@ function applyJobView(j, viewId, viewPage, viewDirect) {
   $('progress').value = j.done;
   $('cancel').disabled = j.status !== 'running';
   $('resume').disabled = ['running', 'complete'].includes(j.status);
+  showExternalSearch(j);
 
   const renderKey = JSON.stringify([viewId, rev, j.done, j.status, viewPage, viewDirect, j.total_results]);
   if (renderKey !== lastRender) {
@@ -335,6 +510,7 @@ $('search').onclick = async () => {
     await estimate(frozen);
     const j = await api('searches', frozen);
     job = j.id;
+    externalSearchId = undefined;
     page = 1;
     lastStatus = null;
     lastInFlight = Number(j.in_flight || 0);
@@ -400,7 +576,7 @@ $('direct').onchange = () => {
 };
 
 setInterval(() => {
-  if (!document.hidden && job && (lastStatus === 'running' || lastInFlight > 0 || pollFailed)) {
+  if (!document.hidden && job && (lastStatus === 'running' || lastInFlight > 0 || lastSourceWait > 0 || pollFailed)) {
     poll({ fromTimer: true });
   }
 }, 1500);
@@ -435,6 +611,7 @@ async function history() {
           (states[j.status] || j.status) + priceNote;
         b.onclick = () => {
           job = j.id;
+          externalSearchId = undefined;
           page = 1;
           lastStatus = null;
           lastInFlight = 0;
@@ -452,6 +629,7 @@ async function history() {
           for (const k of ['alternate', 'openjaw']) {
             if (p[k] != null) $(k).checked = Boolean(p[k]);
           }
+          $('splitOnly').checked = Boolean(p.split_only);
           $('budget').value = p.max_price == null ? '' : String(p.max_price).replace('.', ',');
           formError();
           mode(p.roundtrip);
