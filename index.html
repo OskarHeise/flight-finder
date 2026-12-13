@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f6f7f3">
+  <meta name="theme-color" content="#ffffff">
   <meta name="description" content="Confronta voli da più aeroporti, con date flessibili e un budget a scelta.">
   <title>Flight Finder — Trova il tuo prossimo volo</title>
-  <link rel="icon" type="image/png" href="/static/images/flight-finder-icon.png">
+  <link rel="icon" type="image/svg+xml" href="/static/images/flight.svg">
   <link rel="stylesheet" href="/static/leaflet.css">
   <link rel="stylesheet" href="/static/style.css">
   <script defer src="/static/leaflet.js"></script>
@@ -16,10 +16,34 @@
 <body>
   <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <symbol id="i-plane" viewBox="0 0 24 24">
-      <path d="M17 21v-8l-5-3V4a2 2 0 0 0-4 0v6l-5 3v8l7-4 7 4Z" transform="translate(2 0) rotate(40 10 12)"/>
+      <path d="M21.5 2.5c-1-1-3.1-.2-4.6 1.3l-4.1 4.1-9.2-2L1.5 8l7.2 4.1-4.1 5-3-.2-1.1 1.2 3.9 1.6 1.6 3.8 1.2-1.1-.2-3 5-4.1 4.1 7.2 2.1-2.1-2-9.2 4.1-4.1c1.5-1.5 2.2-3.6 1.2-4.6Z" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="i-takeoff" viewBox="0 0 24 24">
+      <path d="M2 21h20M2 10l2-.5 3 2 4.5-1.3-5-6 2.5-.7 7 5.3 4.2-1.2c2.5-.7 3.3 2.5.8 3.3L6 15.5Z"/>
+    </symbol>
+    <symbol id="i-land" viewBox="0 0 24 24">
+      <path d="M2 21h20M3 5l2 .5 1 4 5 1.4-1-8 2.5.7 3.5 8.6 4.5 1.3c2.5.7 1.7 4-.8 3.3L2 12Z"/>
+    </symbol>
+    <symbol id="i-list" viewBox="0 0 24 24">
+      <path d="M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1"/>
+    </symbol>
+    <symbol id="i-history" viewBox="0 0 24 24">
+      <path d="M3 4v5h5M3.3 9A9 9 0 1 1 4 17m8-10v5l3 2"/>
+    </symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24">
+      <path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/>
+    </symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24">
+      <path d="m6 9 6 6 6-6"/>
+    </symbol>
+    <symbol id="i-info" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.4"/>
+    </symbol>
+    <symbol id="i-pointer" viewBox="0 0 24 24">
+      <path d="m4 3 16 8-7 2-2 7Z"/>
     </symbol>
     <symbol id="i-search" viewBox="0 0 24 24">
-      <circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/>
+      <circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/>
     </symbol>
     <symbol id="i-swap" viewBox="0 0 24 24">
       <path d="M5 8h14m-4-4 4 4-4 4M19 16H5m4-4-4 4 4 4"/>
@@ -53,42 +77,49 @@
   <header class="site-header">
     <div class="shell header-inner">
       <a class="brand" href="/" aria-label="Flight Finder, pagina iniziale">
-        <span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-plane"/></svg></span>
-        <span class="brand-name">Flight <span>Finder</span></span>
+        <img src="/static/images/flight.svg" width="40" height="40" alt="">
+        <span class="brand-name">Flight<span>Finder</span></span>
       </a>
       <nav aria-label="Navigazione principale">
-        <a href="#ricerca">Ricerca</a>
-        <a href="#mappa">Mappa</a>
-        <a href="#offerte">Risultati</a>
+        <a href="#ricerca"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>Ricerca</a>
+        <a href="#mappa"><svg class="icon" aria-hidden="true"><use href="#i-map"/></svg>Mappa</a>
+        <a href="#offerte"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg>Risultati</a>
       </nav>
-      <span class="source">Prezzi da Google Flights</span>
+      <button id="historyToggle" class="secondary" type="button" popovertarget="historyPanel" aria-label="Ricerche recenti">
+        <svg class="icon" aria-hidden="true"><use href="#i-history"/></svg> <span>Ricerche recenti</span>
+      </button>
+      <div id="historyPanel" class="history-panel" popover>
+        <h3>Ricerche recenti</h3>
+        <div id="history" class="history-list"></div>
+        <p id="historyMessage" class="field-help" role="status"></p>
+      </div>
     </div>
   </header>
 
-  <main class="shell">
+  <main>
     <section class="hero" aria-labelledby="page-title">
-      <img src="/static/images/alpine-flight.webp" width="1536" height="512" alt="" fetchpriority="high">
-      <div class="hero-copy">
-        <h1 id="page-title">Trova il tuo<br><em>prossimo volo.</em></h1>
-        <p>Confronta più aeroporti e date flessibili, nel tuo budget.</p>
+      <img src="/static/images/sky-flight.webp" alt="" fetchpriority="high">
+      <div class="shell hero-copy">
+        <h1 id="page-title">Dove vuoi volare?</h1>
+        <p>Confronta voli da più aeroporti e scegli le date più convenienti per te.</p>
       </div>
     </section>
 
-    <noscript><p class="notice">Attiva JavaScript per cercare voli e usare la mappa.</p></noscript>
-    <div class="workspace" id="ricerca" tabindex="-1">
+    <noscript><p class="shell notice">Attiva JavaScript per cercare voli e usare la mappa.</p></noscript>
+    <div class="shell workspace" id="ricerca" tabindex="-1">
       <form id="searchForm" class="panel search-panel" aria-labelledby="search-title" novalidate>
         <div class="panel-head">
-          <h2 id="search-title">Imposta il viaggio</h2>
+          <h2 id="search-title"><svg class="icon" aria-hidden="true"><use href="#i-plane"/></svg>Il tuo viaggio</h2>
           <span class="traveller"><svg class="icon" aria-hidden="true"><use href="#i-person"/></svg> 1 adulto · Economy</span>
         </div>
         <div class="segmented journey-types" role="group" aria-label="Tipo di viaggio">
-          <button type="button" id="round" class="active" aria-pressed="true">Andata e ritorno</button>
-          <button type="button" id="one" aria-pressed="false">Solo andata</button>
+          <button type="button" id="round" class="active" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-swap"/></svg>Andata e ritorno</button>
+          <button type="button" id="one" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>Solo andata</button>
         </div>
 
         <div class="route-fields">
           <div class="route-field">
-            <label for="origins"><span class="route-dot origin-dot" aria-hidden="true"></span>Partenza</label>
+            <label for="origins"><svg class="icon" aria-hidden="true"><use href="#i-takeoff"/></svg>Partenza</label>
             <input id="origins" value="VCE, TSF" placeholder="Città o codice"
                    role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="originsSuggestions"
                    aria-describedby="airportHelp" autocomplete="off" spellcheck="false" required>
@@ -99,7 +130,7 @@
             <svg class="icon" aria-hidden="true"><use href="#i-swap"/></svg>
           </button>
           <div class="route-field">
-            <label for="destinations"><span class="route-dot destination-dot" aria-hidden="true"></span>Destinazione</label>
+            <label for="destinations"><svg class="icon" aria-hidden="true"><use href="#i-land"/></svg>Destinazione</label>
             <input id="destinations" value="BCN" placeholder="Città o codice"
                    role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="destinationsSuggestions"
                    aria-describedby="airportHelp" autocomplete="off" spellcheck="false" required>
@@ -107,15 +138,15 @@
             <ul id="destinationsSuggestions" class="airport-suggestions" role="listbox" aria-label="Aeroporti di destinazione" hidden></ul>
           </div>
         </div>
-        <p id="airportHelp" class="field-help">Separa più aeroporti con una virgola.</p>
+        <p id="airportHelp" class="field-help"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>Separa più aeroporti con una virgola.</p>
 
         <div class="date-presets">
-          <span>Finestra di partenza</span>
+          <span>Date di partenza</span>
           <div role="group" aria-label="Durata della finestra di partenza">
             <button type="button" data-days="1" aria-pressed="false">Data fissa</button>
-            <button type="button" data-days="7" class="active" aria-pressed="true">7 g</button>
-            <button type="button" data-days="30" aria-pressed="false">30 g</button>
-            <button type="button" data-days="90" aria-pressed="false">90 g</button>
+            <button type="button" data-days="7" class="active" aria-pressed="true">7 gg</button>
+            <button type="button" data-days="30" aria-pressed="false">30 gg</button>
+            <button type="button" data-days="90" aria-pressed="false">90 gg</button>
           </div>
         </div>
         <div class="fields">
@@ -135,29 +166,31 @@
           </label>
         </div>
 
-        <div id="tripOptions" class="trip-options">
-          <label id="fastMode" class="check" title="Combina due biglietti singoli">
-            <input id="splitOnly" type="checkbox">
-            <span><strong>Ricerca rapida</strong><small>Solo biglietti separati</small></span>
-          </label>
-          <details id="options">
-            <summary>Aeroporti di ritorno</summary>
-            <div class="airport-options">
-              <label class="check"><input id="alternate" type="checkbox"> Rientra su un altro aeroporto di partenza</label>
-              <label class="check"><input id="openjaw" type="checkbox"> Riparti da un altro aeroporto di destinazione</label>
-              <small>Gli eventuali trasferimenti via terra sono a tuo carico.</small>
+        <div class="search-tools">
+          <details class="advanced">
+            <summary><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>Opzioni avanzate<svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
+            <div id="tripOptions" class="trip-options">
+              <label id="fastMode" class="check" title="Combina due biglietti singoli">
+                <input id="splitOnly" type="checkbox">
+                <span><strong>Ricerca rapida</strong><small>Solo biglietti separati</small></span>
+              </label>
+              <div id="options" class="airport-options">
+                <label class="check"><input id="alternate" type="checkbox"> Rientra su un altro aeroporto di partenza</label>
+                <label class="check"><input id="openjaw" type="checkbox"> Riparti da un altro aeroporto di destinazione</label>
+                <small>Gli eventuali trasferimenti via terra sono a tuo carico.</small>
+              </div>
             </div>
+            <label class="check saved-prices">
+              <input id="useCache" type="checkbox" autocomplete="off">
+              Usa anche prezzi salvati nelle ultime 6 ore
+            </label>
           </details>
+          <button id="estimate" type="button" class="text-btn"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>Stima tempi</button>
         </div>
-
-        <div class="estimate">
-          <span id="estimateText" role="status">Stima di richieste e tempi</span>
-          <button id="estimate" type="button" class="text-btn">Calcola</button>
-        </div>
+        <p id="estimateText" role="status" hidden>Stima di richieste e tempi</p>
         <p id="formError" class="error" role="alert"></p>
         <button id="search" type="submit" class="primary search-submit">
           <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span id="searchLabel">Trova voli</span>
-          <svg class="icon launch-arrow" aria-hidden="true"><use href="#i-arrow"/></svg>
         </button>
         <button id="searchExternal" type="button" class="text-btn kayak-button" aria-controls="externalSearch">
           Confronta su KAYAK <svg class="icon" aria-hidden="true"><use href="#i-external"/></svg>
@@ -166,12 +199,12 @@
 
       <section id="mappa" class="panel map-panel" aria-labelledby="map-title">
         <div class="panel-head">
-          <h2 id="map-title">Mappa degli aeroporti</h2>
-          <svg class="icon panel-icon" aria-hidden="true"><use href="#i-map"/></svg>
+          <h2 id="map-title"><svg class="icon" aria-hidden="true"><use href="#i-map"/></svg>Mappa aeroporti</h2>
+          <p id="catalog" role="status">Caricamento aeroporti…</p>
         </div>
         <div class="map-tools">
           <div class="segmented shape-tools" role="group" aria-label="Strumento della mappa">
-            <button type="button" id="browseTool" class="active" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-map"/></svg>Esplora</button>
+            <button type="button" id="browseTool" class="active" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-pointer"/></svg>Esplora</button>
             <button type="button" id="circleTool" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-circle"/></svg>Cerchio</button>
             <button type="button" id="polygonTool" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-polygon"/></svg>Poligono</button>
           </div>
@@ -193,40 +226,39 @@
           </div>
         </div>
         <div class="map-footer">
+          <label id="radiusControl" class="radius-control" hidden>Raggio <input id="radius" type="range" min="25" max="1500" step="25" value="150"> <output id="radiusText" for="radius">150 km</output></label>
           <div class="map-settings">
-            <p id="catalog" role="status">Caricamento del catalogo aeroporti…</p>
+            <svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>
+            <p id="mapHint">Usa Cerchio o Poligono per selezionare gli aeroporti di un’area.</p>
             <button id="clearArea" type="button" class="text-btn" hidden disabled>Rimuovi area</button>
           </div>
-          <label id="radiusControl" class="radius-control" hidden>Raggio <input id="radius" type="range" min="25" max="1500" step="25" value="150"> <output id="radiusText" for="radius">150 km</output></label>
-          <p id="mapHint">Usa Cerchio o Poligono per selezionare gli aeroporti di un’area.</p>
         </div>
       </section>
     </div>
 
-    <section id="offerte" class="panel results" aria-labelledby="results-title">
+    <section id="offerte" class="shell panel results" aria-labelledby="results-title">
       <div class="results-head">
         <div>
-          <h2 id="results-title" tabindex="-1">Risultati</h2>
+          <h2 id="results-title" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg>Risultati</h2>
           <p id="resultsTrip" class="results-trip" hidden></p>
         </div>
-        <button id="historyToggle" class="secondary" type="button" aria-controls="historyPanel" aria-expanded="false">
-          <svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg> Ricerche recenti
-        </button>
-      </div>
-      <div id="historyPanel" class="history-panel" hidden>
-        <div id="history" class="history-list"></div>
-        <p id="historyMessage" class="field-help" role="status"></p>
+        <span class="source">Prezzi da Google Flights</span>
       </div>
       <div id="searchProgress" class="search-progress" hidden>
         <div class="metrics">
-          <div><span>Miglior prezzo</span><strong id="bestPrice">—</strong></div>
+          <div><span>Miglior prezzo</span><strong id="bestPrice">—</strong><span id="priceChange"></span></div>
           <div><span>Offerte trovate</span><strong id="offerCount">0</strong></div>
           <div><span>Avanzamento</span><strong id="completion">0%</strong></div>
           <div><span>Tempo residuo</span><strong id="eta">—</strong></div>
         </div>
         <div class="status-line">
           <span id="status" role="status"></span>
-          <div><button id="cancel" class="secondary" type="button" disabled>Ferma</button><button id="resume" class="secondary" type="button" disabled>Riprendi</button></div>
+          <div>
+            <button id="cancel" class="secondary" type="button" disabled>Ferma</button>
+            <button id="resume" class="secondary" type="button" disabled>Riprendi</button>
+            <button id="refreshPrices" class="secondary" type="button" hidden disabled
+                    title="Ripeti la ricerca su Google Flights e conserva i risultati precedenti">Aggiorna prezzi</button>
+          </div>
         </div>
         <progress aria-label="Avanzamento ricerca" id="progress" max="1" value="0"></progress>
         <details id="diagnostics" class="diagnostics" hidden>
@@ -266,7 +298,7 @@
         <button id="next" class="secondary" type="button" disabled>Successivi <span aria-hidden="true">→</span></button>
       </nav>
     </section>
-    <footer class="site-footer">
+    <footer class="shell site-footer">
       <p>Prezzi da riconfermare su Google Flights. Bagagli ed extra da verificare.</p>
       <p>Il filtro dei diretti esclude le quotazioni con ritorno da scegliere.</p>
     </footer>

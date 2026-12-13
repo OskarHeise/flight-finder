@@ -228,6 +228,53 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(e['cached'], 1)
         self.assertEqual(e['network_tasks'], len(tasks) - 1)
 
+    def test_refresh_prices_rechecks_cached_fares_and_empty_routes_without_changing_history(self):
+        params = dict(self.p, roundtrip=False, max_price=100, refresh_prices=True)
+        task = app.plan(params)[1][0]
+        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0):
+            previous = None
+            for idx, price in enumerate((72, 85, 66, None, 95, 105)):
+                page = _no_results_html(*task[:2]) if price is None else _flight_html(*task[:3], [price])
+                client.return_value.get.return_value = SimpleNamespace(status_code=200, text=page)
+                estimate = app.estimate(params)
+                self.assertEqual((estimate['cached'], estimate['network_tasks']), (0, 1))
+                sid = app.create(params)['id']
+                with app.db() as conn:
+                    self.assertEqual(list(app._next_tasks(conn, sid, [])), [(0, task)])
+                app.run_task(sid, 0, task)
+                view = app.public(sid)
+                self.assertEqual(client.return_value.get.call_count, idx + 1)
+                self.assertEqual((view['status'], view['http_requests'], view['cached']), ('complete', 1, 0))
+                self.assertEqual(view['best_price'], price if price and price <= 100 else None)
+                if previous:
+                    self.assertEqual(view['previous_best_price'], previous['best_price'])
+                    self.assertEqual(app.public(previous['id'])['best_price'], previous['best_price'])
+                previous = view
+            self.assertEqual(app.estimate(dict(params, refresh_prices=False))['cached'], 1)
+            offers, cached = app.query(task)
+            self.assertTrue(cached)
+            self.assertEqual(offers[0]['price'], 105)
+
+    def test_refresh_prices_allows_shared_new_response_and_compares_selected_search(self):
+        params = dict(self.p, roundtrip=False, refresh_prices=True)
+        first = app.create(params)['id']
+        app._complete_task(first, 0, [test_engine.make_offer('VCE', 'BCN', self.p['start'], 75)], False)
+        second = app.create(params)['id']
+        app._complete_task(second, 0, [test_engine.make_offer('VCE', 'BCN', self.p['start'], 80)], False)
+        selected = app.create(dict(params, previous_search_id=first))['id']
+        concurrent = app.create(params)['id']
+        task = app.load(selected)['tasks'][0]
+        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0):
+            client.return_value.get.return_value = SimpleNamespace(status_code=200, text=_flight_html(*task[:3], [70]))
+            app.run_task(selected, 0, task)
+            app.run_task(concurrent, 0, task)
+            self.assertEqual(client.return_value.get.call_count, 1)
+        self.assertEqual(app.public(selected)['previous_best_price'], 75)
+        shared = app.public(concurrent)
+        self.assertEqual((shared['cached'], shared['best_price'], shared['previous_best_price']), (1, 70, 80))
+        unrelated = app.create(dict(params, previous_search_id=first, destinations=['MAD']))
+        self.assertNotIn('previous_search_id', unrelated['parameters'])
+
     def test_repeated_poll_builds_index_once(self):
         j = app.create(self.p)
         app.clear_result_cache()
@@ -591,7 +638,7 @@ class PerformanceTests(unittest.TestCase):
             self.assertTrue(app.query(task)[1])
             self.assertEqual(client.return_value.get.call_count, 2)
 
-    def test_callback_failures_defer_only_affected_tasks_and_resume_without_duplicates(self):
+    def test_callback_failures_auto_retry_only_affected_tasks_without_duplicates(self):
         sid = app.create(dict(self.p, roundtrip=False, end='2026-07-04'))['id']
         tasks = app.load(sid)['tasks']
         other = app.create(self.p)['id']
@@ -612,17 +659,16 @@ class PerformanceTests(unittest.TestCase):
                 self.assertEqual(row, (2, 'callback_error'))
             for idx in (2, 3):
                 app.run_task(sid, idx, tasks[idx])
-            with app.db() as conn:
+            with app.db() as conn, patch.object(app, 'CALLBACK_BACKOFF', (0,)):
                 app._finalize_if_no_pending(conn, sid, 0)
-            self.assertEqual(app.public(sid)['block_code'], 'deferred_keys_remaining')
-            app.action(sid, 'resume')
+            self.assertEqual(app.public(sid)['status'], 'running')
             self.assertEqual(app.load(sid)['pending'], [0, 1])
             for idx in (0, 1):
                 app.run_task(sid, idx, tasks[idx])
             final = app.public(sid)
             self.assertEqual((final['status'], final['done'], final['http_requests']), ('complete', 4, 8))
 
-    def test_only_consecutive_callback_failures_pause_the_affected_search(self):
+    def test_only_consecutive_callback_failures_delay_the_affected_search(self):
         sid = app.create(dict(self.p, roundtrip=False, end='2026-07-07'))['id']
         tasks = app.load(sid)['tasks']
         other = app.create(self.p)['id']
@@ -634,9 +680,79 @@ class PerformanceTests(unittest.TestCase):
                 self.assertEqual(app.load_meta(sid)['status'], 'running')
                 app.run_task(sid, idx, tasks[idx])
         view = app.public(sid)
-        self.assertEqual((view['status'], view['block_code']), ('blocked', 'repeated_callback_error'))
+        self.assertEqual((view['status'], view['block_code']), ('running', None))
+        self.assertGreater(view['callback_wait_seconds'], 0)
         self.assertEqual((view['done'], view['deferred_tasks'], view['pending_tasks']), (1, 5, 1))
-        self.assertEqual(app.load_meta(other)['status'], 'running')
+        self.assertEqual(app.public(other)['callback_wait_seconds'], 0)
+        app.action(sid, 'cancel')
+        self.assertEqual(app.public(sid)['callback_wait_seconds'], 0)
+
+    def test_worker_recovers_callback_burst_then_retries_only_missing_routes(self):
+        sid = app.create(dict(self.p, roundtrip=False, end='2026-07-05', refresh_prices=True))['id']
+        tasks = app.load(sid)['tasks']
+        by_tfs = _tfs_to_task_map(tasks)
+        launches = []
+
+        def respond(*args, **kwargs):
+            task = by_tfs[kwargs['params']['tfs']]
+            launches.append((task, time.monotonic()))
+            body = _CALLBACK_ERROR_HTML if len(launches) <= 6 else _flight_html(*task[:3], [30])
+            return SimpleNamespace(status_code=200, text=body)
+
+        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0), \
+                patch.object(app, 'WORKERS', 1), patch.object(app, 'CALLBACK_BACKOFF', (0.1,)):
+            client.return_value.get.side_effect = respond
+            stop = threading.Event()
+            thread = threading.Thread(target=app.worker, args=(stop,))
+            thread.start()
+            try:
+                deadline = time.monotonic() + 5
+                while app.load_meta(sid)['status'] == 'running' and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            finally:
+                stop.set()
+                app.wake_worker()
+                thread.join(2)
+        final = app.public(sid)
+        self.assertEqual((final['status'], final['done'], final['total_results']), ('complete', 5, 5))
+        self.assertEqual([task for task, _ in launches[6:]], tasks[3:] + tasks[:3])
+        self.assertGreaterEqual(launches[6][1] - launches[5][1], 0.095)
+        self.assertGreaterEqual(launches[8][1] - launches[7][1], 0.095)
+        self.assertEqual(final['http_requests'], 11)
+
+    def test_persistent_callback_stops_after_bounded_retries_without_fake_empty(self):
+        sid = app.create(dict(self.p, roundtrip=False))['id']
+        task = app.load(sid)['tasks'][0]
+        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0), \
+                patch.object(app, 'CALLBACK_BACKOFF', (0, 0)), app.db() as conn:
+            client.return_value.get.return_value = SimpleNamespace(status_code=200, text=_CALLBACK_ERROR_HTML)
+            for attempt in range(3):
+                app.run_task(sid, 0, task)
+                app._finalize_if_no_pending(conn, sid, 0)
+            self.assertEqual(client.return_value.get.call_count, 6)
+            self.assertIsNone(app._read_cache_entry(conn, app.cache_key(task)))
+        view = app.public(sid)
+        self.assertEqual((view['status'], view['block_code']), ('blocked', 'deferred_keys_remaining'))
+        self.assertEqual((view['done'], view['deferred_tasks'], view['http_requests']), (0, 1, 6))
+
+    def test_callback_outage_is_bounded_and_manual_resume_reopens_only_unverified_tasks(self):
+        sid = app.create(dict(self.p, roundtrip=False, end='2026-07-08'))['id']
+        tasks = app.load(sid)['tasks']
+        other = app.create(self.p)['id']
+        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0), \
+                patch.object(app, 'CALLBACK_BACKOFF', (0,)):
+            client.return_value.get.return_value = SimpleNamespace(status_code=200, text=_no_results_html('VCE', 'BCN'))
+            app.run_task(sid, 0, tasks[0])
+            client.return_value.get.return_value = SimpleNamespace(status_code=200, text=_CALLBACK_ERROR_HTML)
+            for idx in range(1, len(tasks)):
+                app.run_task(sid, idx, tasks[idx])
+        failed = app.public(sid)
+        self.assertEqual(failed['block_code'], 'callback_recovery_exhausted')
+        self.assertEqual((failed['done'], failed['deferred_tasks'], failed['pending_tasks']), (1, 6, 1))
+        self.assertEqual(failed['http_requests'], 13)
+        self.assertEqual(app.public(other)['status'], 'running')
+        resumed = app.action(sid, 'resume')
+        self.assertEqual((resumed['status'], resumed['pending_tasks'], resumed['done']), ('running', 7, 1))
 
     def test_cancel_before_callback_retry_counts_only_the_request_already_sent(self):
         sid = app.create(dict(self.p, roundtrip=False))['id']

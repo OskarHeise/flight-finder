@@ -1,4 +1,4 @@
-const MAP_COLORS = { origins: '#16735a', destinations: '#aa4e2e' };
+const MAP_COLORS = { origins: '#1661ed', destinations: '#e65e1b' };
 const DEFAULT_RADIUS = 150;
 
 function nearestLongitude(longitude, reference) {
@@ -24,7 +24,7 @@ function polygonContains(points, point) {
   return inside;
 }
 
-async function loadBasemap(map, visibleAirports) {
+async function loadBasemap(map, visibleAirports, routePoints) {
   const response = await fetch('/static/world.json');
   if (!response.ok) throw new Error('Basemap unavailable');
   const data = await response.json();
@@ -34,11 +34,11 @@ async function loadBasemap(map, visibleAirports) {
   const renderer = L.canvas({ pane: 'geography', padding: 0.3 });
   L.geoJSON(data.land, {
     renderer, interactive: false, smoothFactor: 0.9,
-    style: { color: '#b5c7ba', opacity: 0.9, weight: 1, fillColor: '#f5f4e9', fillOpacity: 1 },
+    style: { color: '#b7c8ce', opacity: 0.9, weight: 1, fillColor: '#f9faf3', fillOpacity: 1 },
   }).addTo(map);
   L.geoJSON(data.rivers, {
     renderer, interactive: false,
-    style: { color: '#a3c6cb', weight: 0.85, opacity: 0.85 },
+    style: { color: '#add7f7', weight: 1, opacity: 0.85 },
   }).addTo(map);
 
   const labelPane = map.createPane('mapLabels');
@@ -52,8 +52,14 @@ async function loadBasemap(map, visibleAirports) {
     const size = map.getSize();
     const occupied = visibleAirports().map(airport => {
       const { x, y } = map.latLngToContainerPoint([airport.lat, airport.lon]);
-      return [x - 37, y - 15, x + 37, y + 15];
+      return [x - 49, y - 16, x + 49, y + 16];
     });
+    // Keep place names clear of the flight paths and map controls.
+    for (const point of routePoints) {
+      const { x, y } = map.latLngToContainerPoint(point);
+      occupied.push([x - 6, y - 6, x + 6, y + 6]);
+    }
+    occupied.push([0, 0, 205, 51], [size.x - 55, 0, size.x, 55], [size.x - 55, size.y - 110, size.x, size.y]);
     function add(label, lat, lng, type) {
       const { x, y } = map.latLngToContainerPoint([lat, lng]);
       const halfWidth = label.length * (type === 'country' ? 3.8 : 3.15) + 5;
@@ -87,14 +93,18 @@ async function loadBasemap(map, visibleAirports) {
 function createAirportMap({ airports, getCodes, setCodes }) {
   const el = id => document.getElementById(id);
   const sides = Object.keys(MAP_COLORS);
+  const width = el('map').clientWidth;
   const map = L.map('map', {
     zoomControl: false, scrollWheelZoom: false, doubleClickZoom: false, minZoom: 2, maxZoom: 12, zoomSnap: 0.5,
     maxBounds: [[-85, -180], [85, 180]],
-  }).setView([44.8, 7.7], el('map').clientWidth < 500 ? 4.5 : 5);
+  }).setView([44.8, 7.7], width < 300 ? 4 : width < 500 ? 4.5 : 5);
   map.attributionControl.setPrefix(false);
+  // The trip options and estimates can resize the map without a window resize.
+  new ResizeObserver(() => map.invalidateSize({ animate: false })).observe(el('map'));
   L.control.zoom({ position: 'bottomright', zoomInTitle: 'Ingrandisci', zoomOutTitle: 'Riduci' }).addTo(map);
 
   const routeLayers = L.layerGroup().addTo(map);
+  const routePoints = [];
   const draftLayer = L.layerGroup().addTo(map);
   const areas = {};
   const areaLayers = {};
@@ -127,8 +137,10 @@ function createAirportMap({ airports, getCodes, setCodes }) {
     if (!force && key === routeKey) return;
     routeKey = key;
     routeLayers.clearLayers();
+    routePoints.length = 0;
     const showCodes = origins.length + destinations.length <= 10;
     const labelBoxes = [];
+    const planes = [];
 
     if (origins.length * destinations.length <= 8) {
       for (const origin of origins) {
@@ -139,9 +151,22 @@ function createAirportMap({ airports, getCodes, setCodes }) {
           if (path.at(-1).lng > 180) offsets.push(-360);
           if (path.at(-1).lng < -180) offsets.push(360);
           for (const offset of offsets) {
-            L.polyline(path.map(({ lat, lng }) => [lat, lng + offset]), {
-              color: '#348478', opacity: 0.78, weight: 2, dashArray: '4 6', interactive: false,
+            const line = path.map(({ lat, lng }) => L.latLng(lat, lng + offset));
+            routePoints.push(...line);
+            L.polyline(line, {
+              color: MAP_COLORS.origins, opacity: 0.88, weight: 2.4, dashArray: '5 7', interactive: false,
             }).addTo(routeLayers);
+            const middle = line[Math.floor(line.length / 2)];
+            const point = map.project(middle);
+            const delta = map.project(path.at(-1)).subtract(map.project(path[0]));
+            if (delta.distanceTo([0, 0]) < 115 || planes.some(p => p.distanceTo(point) < 44)) continue;
+            planes.push(point);
+            const angle = Math.atan2(delta.y, delta.x) * 180 / Math.PI + 45;
+            const icon = L.divIcon({
+              className: 'route-plane', iconSize: [26, 26],
+              html: `<svg aria-hidden="true" style="transform:rotate(${angle}deg)"><use href="#i-plane"/></svg>`,
+            });
+            L.marker(middle, { icon, interactive: false, keyboard: false }).addTo(routeLayers);
           }
         }
       }
@@ -161,10 +186,10 @@ function createAirportMap({ airports, getCodes, setCodes }) {
         const { x, y } = map.latLngToLayerPoint(point);
         const preferred = id === 'origins' ? ['right', 'left'] : ['left', 'right'];
         const boxes = {
-          left: [x - 44, y - 10, x - 9, y + 10],
-          right: [x + 9, y - 10, x + 44, y + 10],
-          top: [x - 18, y - 30, x + 18, y - 10],
-          bottom: [x - 18, y + 10, x + 18, y + 30],
+          left: [x - 50, y - 13, x - 7, y + 13],
+          right: [x + 7, y - 13, x + 50, y + 13],
+          top: [x - 22, y - 34, x + 22, y - 7],
+          bottom: [x - 22, y + 7, x + 22, y + 34],
         };
         const direction = showCodes && [...preferred, 'top', 'bottom'].find(key => {
           const [l, t, r, b] = boxes[key];
@@ -374,7 +399,7 @@ function createAirportMap({ airports, getCodes, setCodes }) {
   };
 
   renderTools();
-  loadBasemap(map, () => sides.flatMap(selectedAirports)).catch(() => {
+  loadBasemap(map, () => sides.flatMap(selectedAirports), routePoints).catch(() => {
     const note = document.createElement('span');
     note.textContent = 'Cartografia non disponibile';
     note.className = 'map-unavailable';

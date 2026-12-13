@@ -66,6 +66,7 @@ REQUEST_INTERVAL = 0.55
 JITTER_RATIO = 0.22
 INCOMPLETE_PAGE_PAUSE = 15.0
 CALLBACK_FAILURE_LIMIT = 3
+CALLBACK_BACKOFF = (15, 45, 120)
 VERIFICATION_PAUSE = 60.0
 RECOVERY_INTERVAL = 4.0
 RECOVERY_DURATION = 15 * 60
@@ -95,7 +96,23 @@ _launch_history: deque[float] = deque()
 _DEFAULT_PARSE = parse
 _structural_error_db_key: str | None = None
 _structural_error_keys: dict[str, set[str]] = {}
-_callback_failures: dict[str, int] = {}  # Consecutive failed tasks per search, under write_lock.
+
+
+@dataclass
+class _CallbackRecovery:
+    failures: int = 0
+    retry_at: float = 0.0
+    retry_round: int = 0
+
+
+_callback_recovery: dict[str, _CallbackRecovery] = {}  # Per active search, under write_lock.
+
+
+def _callback_wait(search_id: str) -> float:
+    # Read a single deadline without serializing every worker behind SQLite
+    # commits. Final network admission rechecks this under write_lock.
+    state = _callback_recovery.get(search_id)
+    return max(0.0, state.retry_at - time.monotonic()) if state else 0.0
 
 _REAL_CLIENT_CLASS = Client
 _client_lock = threading.Lock()
@@ -377,6 +394,10 @@ def plan(p: dict, today: dt.date | None = None):
     if not isinstance(p, dict):
         raise ValueError('Parametri di ricerca non validi')
     normalized = dict(p)
+    if 'refresh_prices' in normalized and not isinstance(normalized['refresh_prices'], bool):
+        raise ValueError('Opzione di aggiornamento prezzi non valida')
+    if 'previous_search_id' in normalized and not isinstance(normalized['previous_search_id'], str):
+        raise ValueError('Riferimento alla ricerca precedente non valido')
     if 'max_price' in normalized:
         normalized['max_price'] = _parse_max_price(normalized['max_price'])
     for field in ('origins', 'destinations'):
@@ -1199,8 +1220,8 @@ def _store_task_result(
     )
     if cur.rowcount == 0:
         return
-    if not cached:
-        _callback_failures.pop(search_id, None)
+    if not cached and search_id in _callback_recovery:
+        _callback_recovery[search_id].failures = 0
     _insert_offers(conn, search_id, offers, task_index=task_index)
     conn.execute(
         """
@@ -1289,13 +1310,29 @@ def _defer_task(
             'UPDATE searches SET http_requests = http_requests + ?, revision = revision + 1 WHERE id = ?',
             (int(http_attempts), search_id),
         )
-        failures = 0
         if outcome == OUTCOME_CALLBACK_ERROR:
-            failures = _callback_failures.get(search_id, 0) + 1
-            _callback_failures[search_id] = failures
-        else:
-            _callback_failures.pop(search_id, None)
-        if suspend_source:
+            # A burst is often transient. Give this search time to recover without
+            # holding a worker slot or suspending other searches.
+            state = _callback_recovery.setdefault(search_id, _CallbackRecovery())
+            state.failures += 1
+            if state.failures % CALLBACK_FAILURE_LIMIT or not conn.execute(
+                "SELECT 1 FROM search_tasks WHERE search_id = ? AND status = 'pending' LIMIT 1", (search_id,)
+            ).fetchone():
+                return
+            step = state.failures // CALLBACK_FAILURE_LIMIT - 1
+            if step < len(CALLBACK_BACKOFF):
+                state.retry_at = time.monotonic() + CALLBACK_BACKOFF[step]
+            else:
+                # No valid response even after all progressively longer pauses.
+                conn.execute(
+                    """
+                    UPDATE searches SET status = 'blocked', error = ?, error_code = 'callback_recovery_exhausted',
+                        error_detail_json = ?, revision = revision + 1 WHERE id = ? AND status = 'running'
+                    """,
+                    ('Google Flights non risponde dopo più pause e tentativi automatici. '
+                     'Avanzamento salvato. Puoi riprendere più tardi.', detail_json, search_id),
+                )
+        elif suspend_source:
             msg = (
                 f'Due chiavi distinte hanno restituito lo stesso errore strutturale ({code}). '
                 'Nuove richieste sospese: risultati parziali salvati, puoi riprendere più tardi.'
@@ -1310,28 +1347,10 @@ def _defer_task(
                 (msg, f'structural_error_threshold:{code}', detail_json),
             )
         else:
-            counts = _task_counts(conn, search_id)
-            if counts['pending'] == 0 and in_flight_count(search_id) <= 1:
-                msg = _deferred_message(counts['deferred'])
-                block_code = 'deferred_keys_remaining'
-            elif failures >= CALLBACK_FAILURE_LIMIT:
-                msg = (
-                    'Google Flights continua a restituire errori anche dopo un secondo tentativo. '
-                    'Risultati parziali salvati. Scegli Riprendi per riprovare più tardi.'
-                )
-                block_code = 'repeated_callback_error'
-            else:
-                return
-            _callback_failures.pop(search_id, None)
-            conn.execute(
-                """
-                UPDATE searches
-                SET status = 'blocked', error = ?, error_code = ?,
-                    error_detail_json = ?, revision = revision + 1
-                WHERE id = ? AND status = 'running'
-                """,
-                (msg, block_code, detail_json, search_id),
-            )
+            # Finalization belongs to the worker after all in-flight results commit.
+            if search_id in _callback_recovery:
+                _callback_recovery[search_id].failures = 0
+            return
     _notify_rate_waiters()
 
 
@@ -1378,8 +1397,9 @@ def cache_key(t) -> str:
     return json.dumps(['flight-groups-v2', *t])
 
 
-def _cache_cutoff() -> float:
-    return time.time() - CACHE_TTL
+def _cache_cutoff(not_before: float = 0.0) -> float:
+    # Concurrent searches can share a response received after both started.
+    return max(time.time() - CACHE_TTL, not_before)
 
 
 @contextmanager
@@ -1459,7 +1479,8 @@ def _prune_launch_history(now: float) -> tuple[int, int]:
     while _launch_history and _launch_history[0] <= cutoff_10m:
         _launch_history.popleft()
     cutoff_3m = now - 180.0
-    recent_3m = sum(1 for ts in _launch_history if ts > cutoff_3m)
+    # Admissions are monotonic, including the retries during recovery.
+    recent_3m = len(_launch_history) - bisect_right(_launch_history, cutoff_3m)
     return recent_3m, len(_launch_history)
 
 
@@ -2043,7 +2064,7 @@ def _fetch_google_offers(t, should_continue):
     return offers
 
 
-def _read_cache_entry(conn: sqlite3.Connection, key: str) -> tuple[list[dict], str] | None:
+def _read_cache_entry(conn: sqlite3.Connection, key: str, not_before: float = 0.0) -> tuple[list[dict], str] | None:
     row = conn.execute(
         """
         SELECT c.data, m.outcome
@@ -2051,7 +2072,7 @@ def _read_cache_entry(conn: sqlite3.Connection, key: str) -> tuple[list[dict], s
         LEFT JOIN cache_meta m ON m.key = c.key AND m.stamp = c.stamp
         WHERE c.key = ? AND c.stamp > ?
         """,
-        (key, _cache_cutoff()),
+        (key, _cache_cutoff(not_before)),
     ).fetchone()
     if not row:
         return None
@@ -2077,14 +2098,15 @@ def _fetch_query_detailed(
     *,
     on_http_attempt=None,
     write_cache: bool = True,
+    not_before: float = 0.0,
     conn: sqlite3.Connection | None = None,
 ) -> tuple[list[dict], bool, str, SourceDiagnostic | None]:
     key = cache_key(t)
     if conn is not None:
-        hit = _read_cache_entry(conn, key)
+        hit = _read_cache_entry(conn, key, not_before)
     else:
         with db() as c:
-            hit = _read_cache_entry(c, key)
+            hit = _read_cache_entry(c, key, not_before)
     if hit is not None:
         offers, cached_outcome = hit
         return offers, True, cached_outcome, None
@@ -2599,12 +2621,19 @@ def _analyze_split_dependencies(
     superfluous_indices: list[int] = []
     wait_for_outbound_indices: set[int] = set()
 
+    # Flexible returns on the same day often depend on exactly the same set of
+    # outbounds. Evaluate that set once per snapshot, including after a retry.
+    return_groups: dict[tuple[str, str, str], list[int]] = {}
     for idx, ro, rd, rday, status, _ in rows:
         if status != 'pending' or idx in busy_set:
             continue
         # Never prune or delay a key that is also needed as an outbound leg (handles overlapping airports).
         if ro in origins_set and rd in destinations_set and ro != rd and start_str <= rday <= end_str:
             continue
+        group = ('' if openjaw else ro, '' if alternate else rd, rday)
+        return_groups.setdefault(group, []).append(idx)
+
+    for (ro, rd, rday), indices in return_groups.items():
         compat_origins = origins if alternate else ([rd] if rd in origins_set else [])
         compat_dests = destinations if openjaw else ([ro] if ro in destinations_set else [])
         if not compat_origins or not compat_dests:
@@ -2642,9 +2671,9 @@ def _analyze_split_dependencies(
         if compat_count == 0:
             continue
         if all_confirmed_empty:
-            superfluous_indices.append(idx)
+            superfluous_indices.extend(indices)
         elif not has_verified_offer and has_pending_outbound:
-            wait_for_outbound_indices.add(idx)
+            wait_for_outbound_indices.update(indices)
 
     return superfluous_indices, wait_for_outbound_indices, busy_outbound_exists
 
@@ -2688,12 +2717,12 @@ def _mark_superfluous_tasks(conn: sqlite3.Connection, search_id: str, indices: l
 def _finalize_if_no_pending(conn: sqlite3.Connection, search_id: str, busy_count: int) -> None:
     if busy_count > 0 or in_flight_count(search_id) > 0:
         return
-    counts = _task_counts(conn, search_id)
-    if counts['pending'] > 0:
-        return
     with write_lock, _tx(conn):
         row = conn.execute('SELECT status FROM searches WHERE id = ?', (search_id,)).fetchone()
         if not row or row[0] != 'running':
+            return
+        counts = _task_counts(conn, search_id)
+        if counts['pending']:
             return
         if counts['deferred'] == 0:
             conn.execute(
@@ -2701,6 +2730,23 @@ def _finalize_if_no_pending(conn: sqlite3.Connection, search_id: str, busy_count
                 (search_id,),
             )
         else:
+            # Retry only unavailable callbacks, after all untouched routes. Never
+            # requeue verified, pruned, or structurally unreadable responses here.
+            state = _callback_recovery.get(search_id)
+            if state and state.retry_round < len(CALLBACK_BACKOFF):
+                queued = conn.execute(
+                    """
+                    UPDATE search_tasks SET status = 'pending', error_code = NULL, error_detail_json = NULL
+                    WHERE search_id = ? AND status = 'deferred' AND outcome = ?
+                    """,
+                    (search_id, OUTCOME_CALLBACK_ERROR),
+                ).rowcount
+                if queued:
+                    state.retry_at = max(state.retry_at, time.monotonic() + CALLBACK_BACKOFF[state.retry_round])
+                    state.retry_round += 1
+                    conn.execute('UPDATE searches SET revision = revision + 1 WHERE id = ?', (search_id,))
+                    wake_worker()
+                    return
             msg = _deferred_message(counts['deferred'])
             conn.execute(
                 """
@@ -2732,7 +2778,7 @@ def run_task(
         with (db() if conn is None else nullcontext(conn)) as conn:
             row = conn.execute(
                 """
-                SELECT s.status, t.status
+                SELECT s.status, t.status, s.started_at, s.parameters_json
                 FROM searches s
                 JOIN search_tasks t ON t.search_id = s.id AND t.task_index = ?
                 WHERE s.id = ?
@@ -2743,7 +2789,11 @@ def run_task(
                 return
 
             def should_continue():
-                return (stop is None or not stop.is_set()) and _search_is_running(search_id, conn=conn)
+                return (
+                    (stop is None or not stop.is_set())
+                    and not _callback_wait(search_id)
+                    and _search_is_running(search_id, conn=conn)
+                )
 
             if query is _DEFAULT_QUERY and fetch_query is _DEFAULT_FETCH_QUERY:
                 key = cache_key(task)
@@ -2755,6 +2805,7 @@ def run_task(
                         should_continue=should_continue,
                         on_http_attempt=_on_http_attempt,
                         write_cache=False,
+                        not_before=row[2] if json.loads(row[3]).get('refresh_prices') else 0.0,
                         conn=conn,
                     )
                     if outcome == OUTCOME_PARTIAL_READABLE:
@@ -2859,7 +2910,7 @@ def run_task(
 def _next_tasks(conn: sqlite3.Connection, search_id: str, busy: list[int]) -> deque:
     """Prune superfluous split returns, consume fresh cache hits, and return prioritized network candidates."""
     meta_row = conn.execute(
-        'SELECT status, parameters_json FROM searches WHERE id = ?',
+        'SELECT status, parameters_json, started_at FROM searches WHERE id = ?',
         (search_id,),
     ).fetchone()
     if not meta_row or meta_row[0] != 'running':
@@ -2976,7 +3027,7 @@ def _next_tasks(conn: sqlite3.Connection, search_id: str, busy: list[int]) -> de
         LEFT JOIN cache_meta m ON m.key = c.key AND m.stamp = c.stamp
         WHERE c.key IN ({placeholders}) AND c.stamp > ?
         """,
-        (*keys, _cache_cutoff()),
+        (*keys, _cache_cutoff(meta_row[2] if parameters.get('refresh_prices') else 0.0)),
     ).fetchall()
     cached = {r[0]: (r[1], r[2]) for r in cached_rows}
     if cached:
@@ -3057,6 +3108,13 @@ def worker(stop: threading.Event) -> None:
                     "SELECT id, resumed_after_pause FROM searches WHERE status = 'running' ORDER BY seq ASC"
                 ).fetchall()
                 active_set = {r[0] for r in active_rows}
+                # Clean up finished searches without taking the database writer
+                # lock on each scheduling pass while a long search is recovering.
+                stale_recoveries = _callback_recovery.keys() - active_set
+                if stale_recoveries:
+                    with write_lock:
+                        for sid in stale_recoveries:
+                            _callback_recovery.pop(sid, None)
                 for stale_sid in list(rt_buffers):
                     if stale_sid not in active_set:
                         rt_buffers.pop(stale_sid, None)
@@ -3077,6 +3135,10 @@ def worker(stop: threading.Event) -> None:
 
                     queues = deque()
                     for sid in order:
+                        retry_wait = _callback_wait(sid)
+                        if retry_wait > 0:
+                            pause_wait_hint = min(pause_wait_hint or retry_wait, retry_wait)
+                            continue
                         busy = [idx for s, idx in pending if s == sid]
                         buf = rt_buffers.get(sid)
                         if buf and not pause_active:
@@ -3141,8 +3203,8 @@ def worker(stop: threading.Event) -> None:
             if stop.is_set():
                 break
             timeout = 0.05 if pending else 0.1
-            if pause_wait_hint > 0:
-                timeout = min(timeout, max(0.01, pause_wait_hint))
+            if pause_wait_hint > 0 and not pending:
+                timeout = min(60.0, max(0.01, pause_wait_hint))
             signaled = worker_wake.wait(timeout=timeout)
             if signaled or pause_wait_hint > 0:
                 should_check = True
@@ -3215,6 +3277,13 @@ def public(search_id: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE, direct
             total_results = bisect_right(snapshot.entries, max_price, key=lambda entry: entry[0])
         start_idx = (page - 1) * limit
         page_results = materialize_page(conn, snapshot.entries[start_idx : min(start_idx + limit, total_results)])
+        previous_best = None
+        previous_id = meta['parameters'].get('previous_search_id')
+        if previous_id and meta['status'] == 'complete':
+            previous = _read_meta(conn, previous_id)
+            previous_best = result_snapshot(conn, previous, direct).best_price
+            if max_price is not None and previous_best is not None and previous_best > max_price:
+                previous_best = None
 
     total_tasks = meta['total_tasks']
     done = meta['done']
@@ -3272,12 +3341,14 @@ def public(search_id: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE, direct
         'deferred_tasks': deferred_tasks,
         'pending_tasks': pending_tasks,
         'http_requests': http_requests,
+        'callback_wait_seconds': round(_callback_wait(search_id), 2) if meta['status'] == 'running' else 0,
         'partial_results': partial_results,
         'results': page_results,
         'total_results': total_results,
         'page': page,
         'page_size': limit,
         'best_price': snapshot.best_price if total_results else None,
+        'previous_best_price': previous_best,
         'elapsed_seconds': round(elapsed),
         'source_wait_seconds': wait_seconds,
         'source_wait_source': pause_info['source'] if wait_seconds > 0 else None,
@@ -3311,18 +3382,19 @@ def health():
 def history():
     with db() as conn:
         rows = conn.execute(
-            'SELECT id, status, parameters_json FROM searches ORDER BY seq DESC LIMIT 20'
+            'SELECT id, status, parameters_json, started_at FROM searches ORDER BY seq DESC LIMIT 20'
         ).fetchall()
-    return [{'id': r[0], 'status': r[1], 'parameters': json.loads(r[2])} for r in rows]
+    return [{'id': r[0], 'status': r[1], 'parameters': json.loads(r[2]), 'started_at': r[3]} for r in rows]
 
 
 @app.post('/api/estimate')
 def estimate(p: dict):
     try:
         normalized, tasks = plan(p)
-        cutoff = _cache_cutoff()
         with db() as conn:
-            keys = {r[0] for r in conn.execute('SELECT key FROM cache WHERE stamp > ?', (cutoff,))}
+            keys = set() if normalized.get('refresh_prices') else {
+                r[0] for r in conn.execute('SELECT key FROM cache WHERE stamp > ?', (_cache_cutoff(),))
+            }
             pause_info = _current_source_pause(conn)
         cached = sum(cache_key(t) in keys for t in tasks)
         network_tasks = len(tasks) - cached
@@ -3353,12 +3425,36 @@ def estimate(p: dict):
         raise HTTPException(400, str(exc))
 
 
+def _previous_search(parameters: dict, requested_id: str | None) -> str | None:
+    """Compare with the selected snapshot, or the latest matching recent search."""
+    def criteria(p):
+        return {k: v for k, v in p.items() if k not in ('refresh_prices', 'previous_search_id')}
+
+    if requested_id:
+        try:
+            candidates = [load_meta(requested_id)]
+        except ValueError:
+            return None
+    else:
+        candidates = history()
+    target = criteria(parameters)
+    for previous in candidates:
+        if previous['status'] == 'complete' and criteria(previous['parameters']) == target:
+            return previous['id']
+    return None
+
+
 @app.post('/api/searches')
 def create(p: dict):
     try:
         normalized, tasks = plan(p)
     except Exception as exc:
         raise HTTPException(400, str(exc))
+    requested_id = normalized.pop('previous_search_id', None)
+    if normalized.get('refresh_prices'):
+        previous_id = _previous_search(normalized, requested_id)
+        if previous_id:
+            normalized['previous_search_id'] = previous_id
     return public(_create_search_record(normalized, tasks))
 
 
@@ -3384,7 +3480,7 @@ def action(i: str, action: str):
                 raise HTTPException(404, 'Ricerca inesistente')
             status, cached, error_code = row
             if status != 'complete':
-                _callback_failures.pop(i, None)
+                _callback_recovery.pop(i, None)
                 if action == 'cancel':
                     new_status = 'cancelled'
                     _resume_anchors.pop(i, None)
@@ -3424,11 +3520,14 @@ def action(i: str, action: str):
                     )
     if action == 'cancel':
         _notify_rate_waiters()
+        wake_worker()
     else:
         clear_structural_errors()
         # Isolated deferred tasks (including legacy callback blocks) do not
         # warrant slowing down every search. Existing source pauses still apply.
-        if status == 'blocked' and error_code not in ('structural_error_threshold:callback_error', 'deferred_keys_remaining'):
+        if status == 'blocked' and error_code not in (
+            'structural_error_threshold:callback_error', 'repeated_callback_error', 'deferred_keys_remaining',
+        ):
             _pace_source_recovery(0)
         wake_worker()
     return public(i)

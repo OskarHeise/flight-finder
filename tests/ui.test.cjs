@@ -190,6 +190,16 @@ test('provider text is escaped in flight cards', () => {
   assert(!result.includes('<img'));
   assert(result.includes('&lt;script&gt;'));
   assert(result.includes('49'));
+  assert.match(result, /Rilevato il 14 nov/);
+});
+
+test('only completed searches show the change in the best available fare', () => {
+  const { context } = setup();
+  const previous = { parameters: { previous_search_id: 'prior' }, previous_best_price: 72, status: 'complete' };
+  assert.equal(context.priceComparison({ ...previous, status: 'running', best_price: 72 }), '');
+  assert.equal(context.priceComparison({ ...previous, best_price: 72 }), 'Minimo invariato');
+  assert.match(context.priceComparison({ ...previous, best_price: 65.5 }), /−6,50/);
+  assert.match(context.priceComparison({ ...previous, best_price: null }), /Prima 72,00/);
 });
 
 test('search freezes route and budget before awaiting the estimate', async () => {
@@ -254,6 +264,49 @@ test('search freezes route and budget before awaiting the estimate', async () =>
   assert.deepEqual(createBody.destinations, ['BCN']);
   assert.equal(estimateBody.max_price, '150.50');
   assert.equal(createBody.max_price, '150.50');
+  assert.equal(estimateBody.refresh_prices, true);
+  assert.equal(createBody.refresh_prices, true);
+});
+
+test('refresh ignores form edits and cached fares, preserving the original search for comparison', async () => {
+  const parameters = {
+    origins: ['BGY'], destinations: ['PFO'], start: '2027-02-25', end: '2027-02-25',
+    roundtrip: false, max_price: 100,
+  };
+  const original = {
+    id: 'old', status: 'complete', done: 1, total_tasks: 1, cached: 1, parameters,
+    best_price: 72, total_results: 1, results: [], revision: 1,
+  };
+  const requests = [];
+  const gate = deferred();
+  const { elements: e, storage, context } = setup(async (url, options) => {
+    let body = [];
+    if (url.startsWith('/api/searches/old?')) body = original;
+    if (url === '/api/searches' && options?.method === 'POST') {
+      requests.push(JSON.parse(options.body));
+      await gate.promise;
+      body = { ...original, id: 'new', status: 'running', done: 0, cached: 0, best_price: null, total_results: 0 };
+    }
+    if (url.startsWith('/api/searches/new?')) {
+      body = { ...original, id: 'new', cached: 0, parameters: requests[0], best_price: 85, previous_best_price: 72, revision: 2 };
+    }
+    return { ok: true, status: 200, json: async () => body };
+  }, { 'flight-job': 'old' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(e.get('status').textContent, /1 da cache/);
+  assert.equal(e.get('refreshPrices').disabled, false);
+  e.get('destinations').value = 'MAD';
+  e.get('useCache').checked = true;
+  assert.equal(context.params().refresh_prices, false);
+  const refresh = e.get('refreshPrices').onclick();
+  e.get('refreshPrices').onclick();
+  assert.equal(e.get('refreshPrices').disabled, true);
+  gate.resolve();
+  await refresh;
+  assert.deepEqual(requests, [{ ...parameters, refresh_prices: true, previous_search_id: 'old' }]);
+  assert.equal(storage.get('flight-job'), 'new');
+  assert.match(e.get('priceChange').textContent, /\+13,00/);
+  assert.equal(e.get('refreshPrices').disabled, false);
 });
 
 test('actions use actual server status and refresh history', async () => {
@@ -512,11 +565,13 @@ test('editing the criteria invalidates an estimate that is still in flight', asy
     return { ok: true, status: 200, json: async () => ({ tasks: 18, cached: 0, minimum_seconds: 10 }) };
   });
   const estimate = e.get('estimate').onclick();
+  assert.equal(e.get('estimateText').hidden, false);
   e.get('budget').value = '104';
   e.get('budget').oninput();
   gate.resolve();
   await estimate;
   assert.equal(e.get('estimateText').textContent, 'Stima di richieste e tempi');
+  assert.equal(e.get('estimateText').hidden, true);
 });
 
 test('a saved search that no longer exists returns to the initial view', async () => {
@@ -652,6 +707,23 @@ test('fast split-only option hides on one-way, shows hint in estimate, and sends
   assert.equal(e.get('fastMode').hidden, true);
   e.get('round').onclick();
   assert.equal(e.get('fastMode').hidden, false);
+});
+
+test('callback cooldown shows automatic recovery and allows cancellation without manual resume', () => {
+  const { elements: e, context } = setup();
+  const view = {
+    status: 'running', done: 14, total_tasks: 472, deferred_tasks: 4, pending_tasks: 454,
+    callback_wait_seconds: 14.5, total_results: 0, results: [], revision: 1,
+  };
+  context.applyJobView(view, 'retry', 1, false);
+  assert.match(e.get('status').textContent, /ripresa automatica tra 15 s/);
+  assert.equal(e.get('eta').textContent, 'Ripresa tra 15 s');
+  assert.equal(e.get('resume').hidden, true);
+  assert.equal(e.get('cancel').disabled, false);
+  assert.equal(e.get('error').textContent, '');
+  context.applyJobView({ ...view, callback_wait_seconds: 0, eta_seconds: 48 }, 'retry', 1, false);
+  assert.match(e.get('status').textContent, /Ricerca in corso/);
+  assert.equal(e.get('eta').textContent, '48 s');
 });
 
 test('only deferred requests left shows partial results with resume available', () => {
