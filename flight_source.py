@@ -13,12 +13,21 @@ import json
 import logging
 import re
 
+from fast_flights import FlightQuery, create_query
 from fast_flights.model import (
     Airport,
     CarbonEmission,
     Flights,
     SimpleDatetime,
     SingleFlight,
+)
+from fast_flights.pb.flights_pb2 import (
+    Airport as PbAirport,
+    FlightData as PbFlightData,
+    Info as PbInfo,
+    Passenger as PbPassenger,
+    Seat as PbSeat,
+    Trip as PbTrip,
 )
 from selectolax.lexbor import LexborHTMLParser
 
@@ -101,6 +110,80 @@ class SourceParseResult:
     unpriced_count: int = 0
     unreadable_count: int = 0
     route_verified: bool = True
+    unpriced_routes: tuple[tuple[str, str], ...] = ()
+
+
+def _encode_varint(value: int) -> bytes:
+    out = bytearray()
+    while value > 0x7F:
+        out.append((value & 0x7F) | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+def _encode_ld_field(field_number: int, payload_bytes: bytes) -> bytes:
+    return _encode_varint((field_number << 3) | 2) + _encode_varint(len(payload_bytes)) + payload_bytes
+
+
+@dataclass(frozen=True)
+class MultiAirportQuery:
+    """Google Flights `?tfs=` query supporting repeated origin/destination airports per leg."""
+
+    tfs: str
+    language: str = 'en'
+    currency: str = 'EUR'
+
+    def params(self) -> dict[str, str]:
+        return {'tfs': self.tfs, 'hl': self.language, 'curr': self.currency}
+
+    def url(self) -> str:
+        return (
+            f'https://www.google.com/travel/flights/search?tfs={self.tfs}'
+            f'&hl={self.language}&curr={self.currency}'
+        )
+
+
+def create_multi_query(
+    legs: list[tuple[str, tuple[str, ...] | list[str], tuple[str, ...] | list[str]]],
+    *,
+    currency: str = 'EUR',
+    language: str = 'en',
+    roundtrip: bool = False,
+    hide_separate_and_self_transfer: bool = True,
+):
+    """Build a single- or multi-airport Google Flights query.
+
+    Delegates directly to `fast_flights.create_query` for 1x1 legs so single-pair
+    `tfs` strings remain byte-for-byte identical across tests and cache keys.
+    """
+    if all(len(origs) == 1 and len(dests) == 1 for _, origs, dests in legs):
+        ff_legs = [FlightQuery(date=day, from_airport=origs[0], to_airport=dests[0]) for day, origs, dests in legs]
+        return create_query(
+            flights=ff_legs,
+            currency=currency,
+            language=language,
+            trip='round-trip' if roundtrip else 'one-way',
+            hide_separate_and_self_transfer=hide_separate_and_self_transfer,
+        )
+
+    leg_payloads: list[bytes] = []
+    for day, origs, dests in legs:
+        parts = [PbFlightData(date=day).SerializeToString()]
+        for code in origs:
+            parts.append(_encode_ld_field(13, PbAirport(airport=code).SerializeToString()))
+        for code in dests:
+            parts.append(_encode_ld_field(14, PbAirport(airport=code).SerializeToString()))
+        leg_payloads.append(b''.join(parts))
+
+    info_tail = PbInfo(
+        seat=PbSeat.ECONOMY,
+        trip=PbTrip.ROUND_TRIP if roundtrip else PbTrip.ONE_WAY,
+        passengers=[PbPassenger.ADULT],
+        hide_separate_and_self_transfer=True if hide_separate_and_self_transfer else None,
+    ).SerializeToString()
+    raw = b''.join([*(_encode_ld_field(3, leg) for leg in leg_payloads), info_tail])
+    return MultiAirportQuery(tfs=base64.b64encode(raw).decode('ascii'), language=language, currency=currency)
 
 
 class SourceResponseError(RuntimeError):
@@ -250,10 +333,20 @@ def _extract_route_legs(routes) -> list[tuple[set[str], set[str], str | None]] |
     return extracted
 
 
+def _normalize_expected_codes(single: str | None, multi) -> frozenset[str] | None:
+    if multi is not None:
+        codes = frozenset(str(c).strip().upper() for c in multi if c and str(c).strip())
+        return codes or None
+    if single:
+        code = single.strip().upper()
+        return frozenset((code,)) if code else None
+    return None
+
+
 def _validate_route_context(
     payload: list,
-    expected_origin: str | None,
-    expected_destination: str | None,
+    expected_origins: frozenset[str] | None,
+    expected_destinations: frozenset[str] | None,
     expected_date: str | None,
     expected_return_date: str | None,
 ) -> tuple[str, str, tuple[str, ...]]:
@@ -261,15 +354,13 @@ def _validate_route_context(
 
     Returns (status, code, fields) where status is 'matched', 'mismatch', or 'doubtful'.
     """
-    if not expected_origin and not expected_destination and not expected_date and not expected_return_date:
+    if not expected_origins and not expected_destinations and not expected_date and not expected_return_date:
         return ('matched', 'ok', ())
 
     legs = _extract_route_legs(payload[1])
     if not legs:
         return ('doubtful', 'unverified_route_context', ('payload[1]',))
 
-    exp_o = expected_origin.strip().upper() if expected_origin else None
-    exp_d = expected_destination.strip().upper() if expected_destination else None
     exp_ret = expected_return_date or ''
 
     # One-way search receiving a 2-leg roundtrip payload is incoherent.
@@ -279,9 +370,9 @@ def _validate_route_context(
     orig0, dest0, date0 = legs[0]
     if not orig0 or not dest0:
         return ('doubtful', 'unverified_route_context', ('payload[1][0]',))
-    if exp_o and exp_o not in orig0:
+    if expected_origins and not (orig0 & expected_origins):
         return ('mismatch', 'route_mismatch', ('payload[1][0][0]',))
-    if exp_d and exp_d not in dest0:
+    if expected_destinations and not (dest0 & expected_destinations):
         return ('mismatch', 'route_mismatch', ('payload[1][0][1]',))
     if date0 and expected_date and date0 != expected_date:
         return ('mismatch', 'date_mismatch', ('payload[1][0][2]',))
@@ -290,9 +381,9 @@ def _validate_route_context(
         orig1, dest1, date1 = legs[1]
         if not orig1 or not dest1:
             return ('doubtful', 'unverified_route_context', ('payload[1][1]',))
-        if exp_d and exp_d not in orig1:
+        if expected_destinations and not (orig1 & expected_destinations):
             return ('mismatch', 'route_mismatch', ('payload[1][1][0]',))
-        if exp_o and exp_o not in dest1:
+        if expected_origins and not (dest1 & expected_origins):
             return ('mismatch', 'route_mismatch', ('payload[1][1][1]',))
         if date1 and date1 != exp_ret:
             return ('mismatch', 'date_mismatch', ('payload[1][1][2]',))
@@ -355,6 +446,12 @@ def _parse_date(value):
     return (value[0], value[1], value[2])
 
 
+def valid_price(amount) -> bool:
+    # Only amounts representable in integer cents can be compared reliably.
+    return (type(amount) in (int, float) and 0 < amount <= (2**53 - 1) / 100
+            and round(amount, 2) == amount)
+
+
 def _extract_price(price_box):
     """Extract numeric price from Google's ``record[1]`` slot.
 
@@ -377,7 +474,7 @@ def _extract_price(price_box):
         amount = price_entry[1]
         if amount is None:
             return None
-        if isinstance(amount, (int, float)) and not isinstance(amount, bool):
+        if valid_price(amount):
             return amount
     raise _RecordDecodeError('unknown_price_schema', 'record[1][0]')
 
@@ -398,18 +495,14 @@ def _decode_record_classified(record):
             raise _RecordDecodeError('invalid_flight_segment', f'record[0][2][{seg_idx}]')
         from_code = seg[3]
         to_code = seg[6]
-        if (
-            not isinstance(from_code, str)
-            or not from_code
-            or not isinstance(to_code, str)
-            or not to_code
-        ):
+        if not (isinstance(from_code, str) and _IATA_RE.fullmatch(from_code)
+                and isinstance(to_code, str) and _IATA_RE.fullmatch(to_code) and from_code != to_code):
             raise _RecordDecodeError('missing_segment_airport', f'record[0][2][{seg_idx}]')
         from_name = seg[4] if isinstance(seg[4], str) else ''
         to_name = seg[5] if isinstance(seg[5], str) else ''
         departure = SimpleDatetime(date=_parse_date(seg[20]), time=_parse_time(seg[8]))
         arrival = SimpleDatetime(date=_parse_date(seg[21]), time=_parse_time(seg[10]))
-        duration = seg[11] if isinstance(seg[11], int) and not isinstance(seg[11], bool) else 0
+        duration = seg[11] if type(seg[11]) is int and seg[11] > 0 else 0
         plane_type = seg[17] if isinstance(seg[17], str) else ''
         segments.append(
             SingleFlight(
@@ -467,14 +560,18 @@ def _decode_record(record):
 
 def _flight_matches_expected(
     route_meta: tuple[str, str, str],
-    expected_origin: str | None,
-    expected_destination: str | None,
+    expected_origins: frozenset[str] | None,
+    expected_destinations: frozenset[str] | None,
     expected_date: str | None,
 ) -> bool:
     orig, dest, dep_iso = route_meta
-    if expected_origin and orig.upper() != expected_origin.strip().upper():
+    orig_u = orig.upper()
+    dest_u = dest.upper()
+    if orig_u == dest_u:
         return False
-    if expected_destination and dest.upper() != expected_destination.strip().upper():
+    if expected_origins and orig_u not in expected_origins:
+        return False
+    if expected_destinations and dest_u not in expected_destinations:
         return False
     if expected_date and dep_iso != expected_date:
         return False
@@ -486,14 +583,20 @@ def parse_flights_outcome(
     *,
     expected_origin: str | None = None,
     expected_destination: str | None = None,
+    expected_origins: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None = None,
+    expected_destinations: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None = None,
     expected_date: str | None = None,
     expected_return_date: str | None = None,
     attempt: int = 1,
 ) -> SourceParseResult:
     """Parse Google Flights HTML into a classified, structured SourceParseResult."""
+    exp_origs = _normalize_expected_codes(expected_origin, expected_origins)
+    exp_dests = _normalize_expected_codes(expected_destination, expected_destinations)
+    orig_label = expected_origin or (','.join(expected_origins) if expected_origins else '')
+    dest_label = expected_destination or (','.join(expected_destinations) if expected_destinations else '')
     key = (
-        (expected_origin or '', expected_destination or '', expected_date or '', expected_return_date or '')
-        if (expected_origin or expected_destination or expected_date or expected_return_date)
+        (orig_label, dest_label, expected_date or '', expected_return_date or '')
+        if (orig_label or dest_label or expected_date or expected_return_date)
         else None
     )
     document = LexborHTMLParser(html)
@@ -509,17 +612,17 @@ def parse_flights_outcome(
             'Missing Flights dataset: code=missing_dataset, key=%s, attempt=%d, chars=%d, scripts=%d',
             key, attempt, len(html), len(document.css('script')),
         )
-        if (
-            heading.rstrip('.…') == 'verifying'
-            or document.css_first('form[action*="/sorry/"], .g-recaptcha')
-            or any(marker in page_text for marker in ('unusual traffic', 'our systems have detected', 'not a robot'))
-        ):
+        challenge = (document.css_first('form[action*="/sorry/"], .g-recaptcha')
+                     or any(marker in page_text for marker in ('unusual traffic', 'our systems have detected', 'not a robot')))
+        if heading.rstrip('.…') == 'verifying' or challenge:
+            # Only a plain, transient loading screen is eligible for a delayed retry.
+            passive = not challenge and not document.css_first('form, iframe, input') and 'captcha' not in page_text
             diag = SourceDiagnostic(
                 outcome=OUTCOME_RESTRICTION,
                 code='traffic_verification',
                 attempt=attempt,
                 key=key,
-                fields=('document',),
+                fields=('title',) if passive else ('document',),
                 message='La fonte sta verificando il traffico. Puoi riprendere la ricerca a ritmo ridotto.',
             )
             return SourceParseResult(outcome=OUTCOME_RESTRICTION, flights=[], diagnostic=diag, route_verified=False)
@@ -614,7 +717,7 @@ def parse_flights_outcome(
         return SourceParseResult(outcome=OUTCOME_UNKNOWN_SCHEMA, flights=[], diagnostic=diag, route_verified=False)
 
     context_status, context_code, context_fields = _validate_route_context(
-        payload, expected_origin, expected_destination, expected_date, expected_return_date
+        payload, exp_origs, exp_dests, expected_date, expected_return_date
     )
     if context_status == 'mismatch':
         logger.warning(
@@ -637,6 +740,7 @@ def parse_flights_outcome(
     first_error_code: str | None = None
     unique_matched: dict[str, Flights] = {}
     matched_unpriced = 0
+    unpriced_pairs: set[tuple[str, str]] = set()
     mismatched_flights = 0
 
     for group_idx in (2, 3):  # Top departing flights AND other departing flights.
@@ -674,19 +778,21 @@ def parse_flights_outcome(
 
             if decoded[0] == 'unpriced':
                 route_meta = decoded[1]
-                if _flight_matches_expected(route_meta, expected_origin, expected_destination, expected_date):
+                if _flight_matches_expected(route_meta, exp_origs, exp_dests, expected_date):
                     matched_unpriced += 1
+                    unpriced_pairs.add((route_meta[0].upper(), route_meta[1].upper()))
                 else:
                     mismatched_flights += 1
             else:
                 flight_obj = decoded[1]
                 route_meta = decoded[2]
-                if _flight_matches_expected(route_meta, expected_origin, expected_destination, expected_date):
+                if _flight_matches_expected(route_meta, exp_origs, exp_dests, expected_date):
                     unique_matched.setdefault(repr(flight_obj), flight_obj)
                 else:
                     mismatched_flights += 1
 
     verified_flights = list(unique_matched.values())
+    unpriced_routes = tuple(sorted(unpriced_pairs))
     route_verified = context_status == 'matched'
 
     if verified_flights:
@@ -718,6 +824,7 @@ def parse_flights_outcome(
                 unpriced_count=matched_unpriced,
                 unreadable_count=unreadable_count,
                 route_verified=route_verified,
+                unpriced_routes=unpriced_routes,
             )
         diag = SourceDiagnostic(
             outcome=OUTCOME_VERIFIED_OFFERS,
@@ -736,6 +843,7 @@ def parse_flights_outcome(
             unpriced_count=matched_unpriced,
             unreadable_count=0,
             route_verified=route_verified,
+            unpriced_routes=unpriced_routes,
         )
 
     if unreadable_count > 0:
@@ -780,6 +888,7 @@ def parse_flights_outcome(
             unpriced_count=matched_unpriced,
             unreadable_count=0,
             route_verified=route_verified,
+            unpriced_routes=unpriced_routes,
         )
 
     if mismatched_flights > 0:

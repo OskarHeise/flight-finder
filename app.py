@@ -1,7 +1,11 @@
+import asyncio
 import csv
 import datetime as dt
+import gzip
 import io
 import json
+import logging
+import math
 import os
 import random
 import sqlite3
@@ -9,25 +13,29 @@ import threading
 import time
 import urllib.request
 import uuid
-from bisect import bisect_right
-from collections import OrderedDict, deque
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict, defaultdict, deque
 from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
+from itertools import batched
 from pathlib import Path
+from typing import Annotated
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fast_flights import FlightQuery, create_query
-from primp import Client
+from primp import BodyError, Client, RequestError
 
+from fare_index import KIND_RANK, CompactOffer, ResultIndex, build_index
 from flight_source import (
     CallbackStatusError,
     ConsentRequiredError,
@@ -49,9 +57,11 @@ from flight_source import (
     SourceRestrictionError,
     TrafficVerification,
     UnknownSchemaError,
+    create_multi_query,
     parse_flights as parse,
     parse_flights_outcome,
     raise_for_parse_result,
+    valid_price,
 )
 
 ROOT = Path(__file__).parent
@@ -59,10 +69,13 @@ DB = Path(os.environ.get('FLIGHT_FINDER_DATA_DIR') or ROOT) / 'searches.sqlite3'
 AIRPORTS_PATH = ROOT / 'airports.json'
 TIMEZONES_PATH = ROOT / 'airport_timezones.json'
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 WORKERS = 4
+MAX_BATCH_AIRPORTS = 7
+BATCH_COMPLETE_CEILING = 60
 CACHE_BATCH_SIZE = 32
-REQUEST_INTERVAL = 0.55
+CACHE_SCAN_SIZE = 256
+REQUEST_INTERVAL = 0.25
 JITTER_RATIO = 0.22
 INCOMPLETE_PAGE_PAUSE = 15.0
 CALLBACK_FAILURE_LIMIT = 3
@@ -73,6 +86,7 @@ RECOVERY_DURATION = 15 * 60
 CACHE_TTL = 6 * 3600
 MAX_TASKS = 30000
 DEFAULT_PAGE_SIZE = 5
+logger = logging.getLogger(__name__)
 
 # This standalone app uses direct connections; the host session's disabled proxy is not an app setting.
 for _proxy_var in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):
@@ -84,6 +98,7 @@ rate_cond = threading.Condition()
 last_call: float | None = None
 source_pause_until = 0.0
 source_recovery_until = 0.0
+_passive_successes: int | None = None
 source_pause_code: str | None = None
 source_pause_reason: str | None = None
 source_pause_http_status: int | None = None
@@ -121,6 +136,9 @@ _shared_client_factory = None
 _resume_anchors: dict[str, tuple[float, int]] = {}
 
 worker_wake = threading.Event()
+_worker_failed = threading.Event()
+_view_lock = threading.Lock()
+_view_listeners: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = defaultdict(set)
 _in_flight_lock = threading.Lock()
 _in_flight_tasks: dict[str, set[int]] = {}
 
@@ -140,6 +158,21 @@ def wake_worker() -> None:
     worker_wake.set()
 
 
+def _notify_views(search_id: str | None = None) -> None:
+    """Wake only long polls interested in this commit. No DB handles cross threads."""
+    with _view_lock:
+        if search_id is None:
+            listeners = [pair for bucket in _view_listeners.values() for pair in bucket]
+        else:
+            listeners = list(_view_listeners.get(search_id, ()))
+    for loop, event in listeners:
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
+
+
 def _notify_rate_waiters() -> None:
     with rate_cond:
         rate_cond.notify_all()
@@ -150,6 +183,11 @@ def _mark_in_flight(search_id: str, task_index: int) -> None:
         _in_flight_tasks.setdefault(search_id, set()).add(task_index)
 
 
+def _mark_in_flight_many(search_id: str, indices) -> None:
+    with _in_flight_lock:
+        _in_flight_tasks.setdefault(search_id, set()).update(indices)
+
+
 def _clear_in_flight(search_id: str, task_index: int) -> None:
     with _in_flight_lock:
         bucket = _in_flight_tasks.get(search_id)
@@ -157,6 +195,17 @@ def _clear_in_flight(search_id: str, task_index: int) -> None:
             bucket.discard(task_index)
             if not bucket:
                 _in_flight_tasks.pop(search_id, None)
+    _notify_views(search_id)
+
+
+def _clear_in_flight_many(search_id: str, indices) -> None:
+    with _in_flight_lock:
+        bucket = _in_flight_tasks.get(search_id)
+        if bucket is not None:
+            bucket.difference_update(indices)
+            if not bucket:
+                _in_flight_tasks.pop(search_id, None)
+    _notify_views(search_id)
 
 
 def in_flight_count(search_id: str) -> int:
@@ -238,6 +287,11 @@ def _parse_local_iso(local_dt_str: str) -> dt.datetime | None:
 
 
 def local_to_utc_interval(airport_code: str, local_dt_str: str) -> tuple[int, int] | None:
+    return _utc_interval(get_airport_timezone(airport_code), local_dt_str)
+
+
+@lru_cache(maxsize=32768)
+def _utc_interval(tz: ZoneInfo | None, local_dt_str: str) -> tuple[int, int] | None:
     """Resolve an airport's local wall clock time to a UTC epoch-seconds interval.
 
     Returns:
@@ -246,7 +300,6 @@ def local_to_utc_interval(airport_code: str, local_dt_str: str) -> tuple[int, in
       - None if airport timezone is missing/unknown, timestamp is invalid, or wall time
         falls in a non-existent DST spring-forward gap.
     """
-    tz = get_airport_timezone(airport_code)
     if tz is None:
         return None
     naive = _parse_local_iso(local_dt_str)
@@ -255,8 +308,11 @@ def local_to_utc_interval(airport_code: str, local_dt_str: str) -> tuple[int, in
     valid: list[int] = []
     for fold in (0, 1):
         aware = naive.replace(tzinfo=tz, fold=fold)
-        utc_dt = aware.astimezone(dt.timezone.utc)
-        roundtrip = utc_dt.astimezone(tz)
+        try:
+            utc_dt = aware.astimezone(dt.timezone.utc)
+            roundtrip = utc_dt.astimezone(tz)
+        except OverflowError:
+            return None
         if roundtrip.replace(tzinfo=None) == naive and roundtrip.fold == fold:
             valid.append(int(utc_dt.timestamp()))
     if not valid:
@@ -390,12 +446,22 @@ def _spread_indices(count: int) -> list[int]:
     return result
 
 
-def plan(p: dict, today: dt.date | None = None):
+def _plan_shape(p: dict, today: dt.date | None = None) -> tuple[dict, int, int, int]:
     if not isinstance(p, dict):
         raise ValueError('Parametri di ricerca non validi')
     normalized = dict(p)
     if 'refresh_prices' in normalized and not isinstance(normalized['refresh_prices'], bool):
         raise ValueError('Opzione di aggiornamento prezzi non valida')
+    for option in ('roundtrip', 'openjaw', 'alternate', 'split_only'):
+        if option in normalized and not isinstance(normalized[option], bool):
+            raise ValueError('Opzione di viaggio non valida')
+    if 'route_labels' in normalized:
+        labels = normalized['route_labels']
+        if not isinstance(labels, dict) or any(
+            key not in ('origins', 'destinations') or not isinstance(label, str)
+            for key, label in labels.items()
+        ):
+            raise ValueError('Nomi dei luoghi non validi')
     if 'previous_search_id' in normalized and not isinstance(normalized['previous_search_id'], str):
         raise ValueError('Riferimento alla ricerca precedente non valido')
     if 'max_price' in normalized:
@@ -440,6 +506,8 @@ def plan(p: dict, today: dt.date | None = None):
         high = _parse_strict_int(normalized.get('max'), 'Soggiorno da 1 a 90 notti')
         if not (1 <= low <= high <= 90):
             raise ValueError('Soggiorno da 1 a 90 notti')
+        if dt.date.max.toordinal() - end.toordinal() < high:
+            raise ValueError('Controlla la data di ritorno')
         openjaw = bool(normalized.get('openjaw', False))
         alternate = bool(normalized.get('alternate', False))
         split_only = bool(normalized.get('split_only', False))
@@ -464,112 +532,80 @@ def plan(p: dict, today: dt.date | None = None):
     origins = normalized['origins']
     destinations = normalized['destinations']
     limit_msg = 'Ricerca troppo ampia: riduci aeroporti, date o notti (massimo 30.000 richieste pianificate)'
-    pair_count = len(origins) * len(destinations) - len(set(origins).intersection(destinations))
-    if not pair_count:
+    overlap = len(set(origins).intersection(destinations))
+    pairs = len(origins) * len(destinations) - overlap
+    if not pairs:
         raise ValueError('Partenza e destinazione devono essere differenti')
-    if pair_count * num_days > MAX_TASKS:
+    singles = pairs * num_days
+    quotes = 0
+    if roundtrip:
+        # All reverse routes share one contiguous interval. A task can serve
+        # both directions only if both its airports and its date overlap.
+        singles += pairs * (num_days + high - low) - overlap * (overlap - 1) * max(0, num_days - low)
+        if not split_only:
+            quotes = pairs * num_days * (high - low + 1)
+    if singles + quotes > MAX_TASKS:
         raise ValueError(limit_msg)
+    return normalized, num_days, singles, quotes
 
-    out_pairs = [(o, d) for o in origins for d in destinations if o != d]
-    out_dates = [(start + dt.timedelta(days=n)).isoformat() for n in range(num_days)]
 
-    tasks: set[tuple[str, str, str, str]] = set()
-
-    def add_unique(task: tuple[str, str, str, str]) -> None:
-        if task not in tasks:
-            if len(tasks) >= MAX_TASKS:
-                raise ValueError(limit_msg)
-            tasks.add(task)
-
+def _ordered_tasks(parameters: dict, num_days: int):
+    origins, destinations = parameters['origins'], parameters['destinations']
+    pairs = [(o, d) for o in origins for d in destinations if o != d]
+    start = dt.date.fromisoformat(parameters['start'])
     day_spread = _spread_indices(num_days)
-
-    if not roundtrip:
-        ordered_ow: list[tuple[str, str, str, str]] = []
+    if not parameters['roundtrip']:
         for day_idx in day_spread:
-            day = out_dates[day_idx]
-            for o, d in out_pairs:
-                task = (o, d, day, '')
-                if task not in tasks:
-                    add_unique(task)
-                    ordered_ow.append(task)
-        return normalized, ordered_ow
+            day = (start + dt.timedelta(days=day_idx)).isoformat()
+            for o, d in pairs:
+                yield o, d, day, ''
+        return
 
-    nights_count = high - low + 1
-    if not split_only and len(out_pairs) * num_days * nights_count > MAX_TASKS:
-        raise ValueError(limit_msg)
+    low, high = parameters['min'], parameters['max']
+    dates = [(start + dt.timedelta(days=offset)).isoformat() for offset in range(num_days + high)]
+    night_spread = _spread_indices(high - low + 1)
+    ret_pairs = sorted((d, o) for o, d in pairs)
+    o0, d0 = pairs[0]
+    if not parameters.get('split_only'):
+        yield o0, d0, dates[0], dates[low]
 
-    # Every valid return is the reverse of an outbound pair. Flexibility
-    # changes which fares can be combined, not which legs must be queried.
-    ret_pairs = sorted((d, o) for o, d in out_pairs)
-    ret_dates = [
-        (start + dt.timedelta(days=offset)).isoformat()
-        for offset in range(low, (end - start).days + high + 1)
-    ]
-
-    for o, d in out_pairs:
-        for day in out_dates:
-            add_unique((o, d, day, ''))
-    for ro, rd in ret_pairs:
-        for rday in ret_dates:
-            add_unique((ro, rd, rday, ''))
-    if not split_only:
-        for o, d in out_pairs:
-            for day_idx, day in enumerate(out_dates):
-                for n in range(low, high + 1):
-                    add_unique((o, d, day, ret_dates[day_idx + n - low]))
-
-    # Start with one comparable A/R quote (when enabled) and both legs of a possible split fare.
-    o0, d0 = out_pairs[0]
-    day0, ret0 = out_dates[0], ret_dates[0]
-    if split_only:
-        first_candidates = [(o0, d0, day0, ''), (d0, o0, ret0, '')]
-    else:
-        first_candidates = [(o0, d0, day0, ret0), (o0, d0, day0, ''), (d0, o0, ret0, '')]
-    first_tasks = [t for t in first_candidates if t in tasks]
-    remaining = set(tasks)
-    remaining.difference_update(first_tasks)
-
-    night_spread = _spread_indices(nights_count)
-    ordered: list[tuple[str, str, str, str]] = []
-
-    # Phase 1: All one-way legs across strided departure dates paired immediately with matching return dates,
-    # so complete split fares surface across the entire calendar within the first few dozen requests.
+    # Probe one viable split first. Each date needs only one pass per
+    # direction, even for 90 different stay lengths.
+    first_out = (o0, d0, dates[0], '')
+    first_back = (d0, o0, dates[low], '')
+    yield first_out
+    yield first_back
+    seen = {first_out, first_back}
+    return_days = set()
     for day_idx in day_spread:
-        day = out_dates[day_idx]
-        for o, d in out_pairs:
-            t = (o, d, day, '')
-            if t in remaining:
-                remaining.remove(t)
-                ordered.append(t)
-        for n_off in night_spread:
-            rday = ret_dates[day_idx + n_off]
+        for o, d in pairs:
+            leg = (o, d, dates[day_idx], '')
+            if leg not in seen:
+                seen.add(leg)
+                yield leg
+        for offset in night_spread:
+            ret_idx = day_idx + low + offset
+            if ret_idx in return_days:
+                continue
+            return_days.add(ret_idx)
             for ro, rd in ret_pairs:
-                t = (ro, rd, rday, '')
-                if t in remaining:
-                    remaining.remove(t)
-                    ordered.append(t)
+                leg = (ro, rd, dates[ret_idx], '')
+                if leg not in seen:
+                    seen.add(leg)
+                    yield leg
 
-    # Phase 2: Round-trip quotes across strided departure dates and stay lengths (further prioritized dynamically by price).
-    if not split_only:
+    if not parameters.get('split_only'):
         for day_idx in day_spread:
-            day = out_dates[day_idx]
-            for n_off in night_spread:
-                rday = ret_dates[day_idx + n_off]
-                for o, d in out_pairs:
-                    t = (o, d, day, rday)
-                    if t in remaining:
-                        remaining.remove(t)
-                        ordered.append(t)
+            for offset in night_spread:
+                for o, d in pairs:
+                    if not day_idx and not offset and (o, d) == (o0, d0):
+                        continue
+                    yield o, d, dates[day_idx], dates[day_idx + low + offset]
 
-    if remaining:
-        origins_set = set(origins)
-        ordered.extend(
-            sorted(
-                remaining,
-                key=lambda t: (bool(t[3]), t[2], t[0] not in origins_set, t[0], t[1], t[3]),
-            )
-        )
-    return normalized, first_tasks + ordered
+
+def plan(p: dict, today: dt.date | None = None):
+    normalized, num_days, _, _ = _plan_shape(p, today)
+    return normalized, list(_ordered_tasks(normalized, num_days))
 
 
 # ---------------------------------------------------------------------------
@@ -625,6 +661,9 @@ def _create_tables(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         'CREATE INDEX IF NOT EXISTS idx_search_tasks_oneway ON search_tasks(search_id, ret_date, status)'
+    )
+    conn.execute(
+        'CREATE INDEX IF NOT EXISTS idx_search_tasks_dates ON search_tasks(search_id, status, dep_date, ret_date, task_index)'
     )
 
     conn.execute(
@@ -710,6 +749,9 @@ def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
 
     conn.execute(
         'CREATE INDEX IF NOT EXISTS idx_search_tasks_oneway ON search_tasks(search_id, ret_date, status)'
+    )
+    conn.execute(
+        'CREATE INDEX IF NOT EXISTS idx_search_tasks_dates ON search_tasks(search_id, status, dep_date, ret_date, task_index)'
     )
     conn.execute(
         """
@@ -848,6 +890,19 @@ def _migrate_legacy_jobs(conn: sqlite3.Connection) -> None:
     conn.execute('DROP TABLE jobs')
 
 
+def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
+    # Progress changes much more often than fares. This token is committed in
+    # the same transaction as the rows that invalidate a ranking.
+    conn.execute('ALTER TABLE searches ADD COLUMN offers_revision INTEGER NOT NULL DEFAULT 0')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_offers_task ON search_offers(search_id, task_index)')
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_tasks_exceptions ON search_tasks(search_id, status, outcome)
+        WHERE status IN ('superfluous', 'deferred') OR outcome = 'unpriced_flights'
+    """)
+    # Some earlier v1 databases did not have all secondary indexes.
+    _create_tables(conn)
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     version = conn.execute('PRAGMA user_version').fetchone()[0]
     if version >= SCHEMA_VERSION:
@@ -866,8 +921,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             if version == 0:
                 _create_tables(conn)
                 _migrate_legacy_jobs(conn)
-            else:
+            elif version == 1:
                 _migrate_v1_to_v2(conn)
+            _migrate_v2_to_v3(conn)
             conn.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
             conn.execute('COMMIT')
         except Exception:
@@ -875,17 +931,52 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             raise
 
 
-@contextmanager
-def db(*, check_same_thread: bool = True):
-    conn = sqlite3.connect(DB, timeout=30, isolation_level=None, check_same_thread=check_same_thread)
+def _connect(*, check_same_thread: bool):
+    conn = sqlite3.connect(DB, timeout=5, isolation_level=None, check_same_thread=check_same_thread)
     try:
-        conn.execute('PRAGMA busy_timeout=30000')
         conn.execute('PRAGMA foreign_keys=ON')
         conn.execute('PRAGMA synchronous=NORMAL')
         _ensure_schema(conn)
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
+@contextmanager
+def db(*, check_same_thread: bool = True):
+    conn = _connect(check_same_thread=check_same_thread)
+    try:
         yield conn
     finally:
         conn.close()
+
+
+_reader_lock = threading.Lock()
+_idle_readers: list[sqlite3.Connection] = []
+_reader_db: Path | None = None
+
+
+@contextmanager
+def read_db():
+    """Reuse read-only connections only during the ASGI lifespan, one borrower per connection."""
+    with _reader_lock:
+        pooled = _reader_db == DB
+        conn = _idle_readers.pop() if pooled and _idle_readers else None
+    if conn is None:
+        conn = _connect(check_same_thread=False)
+        conn.execute('PRAGMA query_only=ON')
+    try:
+        yield conn
+    finally:
+        # End the snapshot before pooling, even on an exception. Otherwise
+        # stale readers can prevent WAL checkpoints for the life of the app.
+        conn.rollback()
+        with _reader_lock:
+            if pooled and _reader_db == DB and len(_idle_readers) < 8:
+                _idle_readers.append(conn)
+            else:
+                conn.close()
 
 
 @contextmanager
@@ -907,7 +998,7 @@ def _read_meta(conn: sqlite3.Connection, search_id: str) -> dict:
     row = conn.execute(
         """
         SELECT id, parameters_json, status, total_tasks, done, cached, started_at, error, revision,
-               http_requests, error_code, error_detail_json, resumed_after_pause
+               http_requests, error_code, error_detail_json, resumed_after_pause, offers_revision
         FROM searches
         WHERE id = ?
         """,
@@ -929,6 +1020,7 @@ def _read_meta(conn: sqlite3.Connection, search_id: str) -> dict:
         'error_code': row[10],
         'error_detail': json.loads(row[11]) if row[11] else None,
         'resumed_after_pause': row[12] or 0.0,
+        'offers_revision': row[13],
     }
 
 
@@ -941,6 +1033,18 @@ def _task_counts(conn: sqlite3.Connection, search_id: str) -> dict[str, int]:
         if status in counts:
             counts[status] = int(cnt)
     return counts
+
+
+def _progress_counts(conn: sqlite3.Connection, meta: dict) -> tuple[int, int, int]:
+    # done includes pruned tasks. The partial index is typically empty even
+    # on very large searches, so polls needn't scan thousands of normal rows.
+    return conn.execute("""
+        SELECT COUNT(*) FILTER (WHERE status = 'superfluous'),
+               COUNT(*) FILTER (WHERE status = 'deferred'),
+               COUNT(*) FILTER (WHERE outcome = 'unpriced_flights' AND status = 'done')
+        FROM search_tasks WHERE search_id = ?
+          AND (status IN ('superfluous', 'deferred') OR outcome = 'unpriced_flights')
+    """, (meta['id'],)).fetchone()
 
 
 def load_meta(search_id: str) -> dict:
@@ -1048,7 +1152,7 @@ def save(j: dict) -> None:
                     """
                     UPDATE searches
                     SET parameters_json = ?, status = ?, total_tasks = ?, done = ?,
-                        cached = ?, started_at = ?, error = ?, revision = ?
+                        cached = ?, started_at = ?, error = ?, revision = ?, offers_revision = offers_revision + 1
                     WHERE id = ?
                     """,
                     (
@@ -1113,12 +1217,23 @@ def save(j: dict) -> None:
         wake_worker()
 
 
-def _create_search_record(parameters: dict, tasks: list[tuple[str, str, str, str]]) -> str:
-    sid = uuid.uuid4().hex
+def _create_search_record(parameters: dict, tasks: list[tuple[str, str, str, str]], request_id: str | None = None) -> str:
+    sid = request_id or uuid.uuid4().hex
     started_at = time.time()
     total_tasks = len(tasks)
     with write_lock, db() as conn:
         with _tx(conn):
+            if request_id:
+                previous = conn.execute('SELECT parameters_json FROM searches WHERE id = ?', (sid,)).fetchone()
+                if previous:
+                    old = json.loads(previous[0])
+                    # The automatic comparison snapshot may have changed since
+                    # the original response was lost on the way to the client.
+                    if {k: v for k, v in old.items() if k != 'previous_search_id'} != {
+                        k: v for k, v in parameters.items() if k != 'previous_search_id'
+                    }:
+                        raise HTTPException(409, 'Identificativo già usato per un altro viaggio.')
+                    return sid
             conn.execute(
                 """
                 INSERT INTO searches (
@@ -1135,7 +1250,7 @@ def _create_search_record(parameters: dict, tasks: list[tuple[str, str, str, str
                         status, cached, completed_at
                     ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, NULL)
                     """,
-                    [(sid, idx, t[0], t[1], t[2], t[3]) for idx, t in enumerate(tasks)],
+                    ((sid, idx, *t) for idx, t in enumerate(tasks)),
                 )
     wake_worker()
     return sid
@@ -1219,6 +1334,10 @@ def _store_task_result(
         return
     if not cached and search_id in _callback_recovery:
         _callback_recovery[search_id].failures = 0
+    # A successful retry supersedes any provisional fares from a partially
+    # readable response, including when the verified result is now empty.
+    replaced = conn.execute('DELETE FROM search_offers WHERE search_id = ? AND task_index = ?',
+                            (search_id, task_index)).rowcount
     _insert_offers(conn, search_id, offers, task_index=task_index)
     conn.execute(
         """
@@ -1227,13 +1346,14 @@ def _store_task_result(
             cached = cached + ?,
             http_requests = http_requests + ?,
             revision = revision + 1,
+            offers_revision = offers_revision + ?,
             status = CASE
                 WHEN status = 'running' AND done + 1 >= total_tasks THEN 'complete'
                 ELSE status
             END
         WHERE id = ?
         """,
-        (int(bool(cached)), int(http_attempts), search_id),
+        (int(bool(cached)), int(http_attempts), int(bool(offers or replaced)), search_id),
     )
 
 
@@ -1302,10 +1422,13 @@ def _defer_task(
         if cur.rowcount == 0:
             return
         if offers:
+            conn.execute('DELETE FROM search_offers WHERE search_id = ? AND task_index = ?',
+                         (search_id, task_index))
             _insert_offers(conn, search_id, offers, task_index=task_index)
         conn.execute(
-            'UPDATE searches SET http_requests = http_requests + ?, revision = revision + 1 WHERE id = ?',
-            (int(http_attempts), search_id),
+            'UPDATE searches SET http_requests = http_requests + ?, revision = revision + 1, '
+            'offers_revision = offers_revision + ? WHERE id = ?',
+            (int(http_attempts), int(bool(offers)), search_id),
         )
         if outcome == OUTCOME_CALLBACK_ERROR:
             # A burst is often transient. Give this search time to recover without
@@ -1349,6 +1472,8 @@ def _defer_task(
                 _callback_recovery[search_id].failures = 0
             return
     _notify_rate_waiters()
+    if suspend_source:
+        _notify_views()
 
 
 def _record_task_error(
@@ -1373,6 +1498,23 @@ def _record_task_error(
                     """,
                     (message, code, detail_json),
                 )
+                # Only requeue this search on its first passive "Verifying..."
+                # response. Both network admission and the scheduler still obey
+                # the full persisted pause and the slower recovery interval.
+                if code == 'traffic_verification' and diagnostic and diagnostic.fields == ('title',):
+                    conn.execute(
+                        """
+                        UPDATE searches
+                        SET status = 'running', error = NULL, error_code = NULL,
+                            error_detail_json = NULL, resumed_after_pause = ?, revision = revision + 1
+                        WHERE id = ? AND status = 'blocked' AND error_code = 'traffic_verification'
+                          AND done = 0 AND http_requests = 1 AND resumed_after_pause = 0
+                          AND EXISTS (SELECT 1 FROM source_state WHERE id = 1
+                                      AND pause_code = 'traffic_verification' AND pause_http_status = 200
+                                      AND pause_retry_after IS NULL)
+                        """,
+                        (time.time(), search_id),
+                    )
             else:
                 conn.execute(
                     """
@@ -1384,6 +1526,7 @@ def _record_task_error(
                     (message, code, detail_json, search_id),
                 )
     _notify_rate_waiters()
+    _notify_views(None if global_block else search_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1392,6 +1535,21 @@ def _record_task_error(
 
 def cache_key(t) -> str:
     return json.dumps(['flight-groups-v2', *t])
+
+
+def _task_cache_key(t, parameters: dict | None = None) -> str:
+    if not t[3] or not parameters:
+        return cache_key(t)
+    alt = bool(parameters.get('alternate', False))
+    oj = bool(parameters.get('openjaw', False))
+    if not alt and not oj:
+        return cache_key(t)
+    o, d, day, ret = t
+    alt_scope = sorted(parameters.get('origins') or (o,)) if alt else [o]
+    oj_scope = sorted(parameters.get('destinations') or (d,)) if oj else [d]
+    if len(alt_scope) <= 1 and len(oj_scope) <= 1:
+        return cache_key(t)
+    return json.dumps(['flight-groups-flex-v2', o, d, day, ret, alt_scope, oj_scope])
 
 
 def _cache_cutoff(not_before: float = 0.0) -> float:
@@ -1430,11 +1588,12 @@ def _get_http_client():
                     impersonate_os='windows',
                     cookie_store=True,
                     referer=True,
-                    timeout=40,
+                    timeout=18,
+                    connect_timeout=6,
                     cookies={'SOCS': 'CAI'},
                 )
             else:
-                instance = factory(impersonate='chrome_145', timeout=40)
+                instance = factory(impersonate='chrome_145', timeout=18)
             _shared_client = instance
             _shared_client_factory = factory
         return _shared_client
@@ -1453,22 +1612,21 @@ def _adaptive_scale(recent_3m: int, recent_10m: int) -> float:
     if recent_3m >= 165 or recent_10m >= 290:
         return 3.5
     if recent_3m >= 115 or recent_10m >= 210:
-        return 2.4
+        return 2.6
     if recent_3m >= 60 or recent_10m >= 130:
-        return 1.55
+        return 1.8
     return 1.0
 
 
 def _estimate_pacing_seconds(network_tasks: int) -> int:
     if network_tasks <= 1 or REQUEST_INTERVAL <= 0:
         return 0
-    total = 0.0
-    for idx in range(1, network_tasks):
-        # Approximate rolling counts at step idx for realistic estimate display.
-        recent_3m = min(idx, 175)
-        recent_10m = min(idx, 320)
-        total += REQUEST_INTERVAL * _adaptive_scale(recent_3m, recent_10m)
-    return round(total)
+    # The estimate assumes a fresh rolling window. Sum equal-rate spans.
+    boundaries = (1, 60, 115, 165, network_tasks)
+    return round(REQUEST_INTERVAL * sum(
+        max(0, min(stop, network_tasks) - first) * _adaptive_scale(first, first)
+        for first, stop in zip(boundaries, boundaries[1:])
+    ))
 
 
 def _prune_launch_history(now: float) -> tuple[int, int]:
@@ -1523,7 +1681,7 @@ def _verification_pause(retry_after: str | None) -> float:
 
 def restore_source_state(conn: sqlite3.Connection | None = None, *, force: bool = True) -> dict:
     """Restore persisted global source pause and recovery windows from SQLite."""
-    global source_pause_until, source_recovery_until
+    global source_pause_until, source_recovery_until, _passive_successes
     global source_pause_code, source_pause_reason, source_pause_http_status
     global source_pause_retry_after, source_pause_source, source_pause_updated_at
     global _source_state_db_key
@@ -1548,6 +1706,7 @@ def restore_source_state(conn: sqlite3.Connection | None = None, *, force: bool 
     now_mono = time.monotonic()
     with rate_cond:
         _source_state_db_key = str(DB)
+        _passive_successes = None
         if not row:
             if force:
                 source_pause_until = 0.0
@@ -1563,6 +1722,8 @@ def restore_source_state(conn: sqlite3.Connection | None = None, *, force: bool 
         paused_until_wall, recovery_until_wall, p_code, p_reason, p_status, p_ra, p_src, updated_at = row
         rem_pause = max(0.0, float(paused_until_wall or 0.0) - now_wall)
         rem_recovery = max(0.0, float(recovery_until_wall or 0.0) - now_wall)
+        if (rem_pause > 0 or rem_recovery > 0) and p_code == 'traffic_verification' and p_status == 200 and p_ra is None:
+            _passive_successes = 0
         if rem_pause > 0:
             source_pause_until = now_mono + rem_pause
             source_recovery_until = max(source_pause_until, now_mono + rem_recovery)
@@ -1645,7 +1806,7 @@ def _persist_source_pause(
     global_block: bool = False,
     diagnostic: SourceDiagnostic | None = None,
 ) -> None:
-    global source_pause_until, source_recovery_until
+    global source_pause_until, source_recovery_until, _passive_successes
     global source_pause_code, source_pause_reason, source_pause_http_status
     global source_pause_retry_after, source_pause_source, source_pause_updated_at
     global _source_state_db_key
@@ -1653,6 +1814,12 @@ def _persist_source_pause(
     now_mono = time.monotonic()
     now_wall = time.time()
     with rate_cond:
+        # A plain loading page may be transient. Keep hard restrictions and
+        # repeated checks on the full conservative recovery schedule.
+        passive = (code == 'traffic_verification' and http_status == 200 and retry_after is None
+                   and diagnostic is not None and diagnostic.fields == ('title',)
+                   and now_mono >= source_recovery_until)
+        _passive_successes = 0 if passive else None
         source_pause_until = max(source_pause_until, now_mono + max(0.0, pause))
         if recovery:
             source_recovery_until = max(source_recovery_until, source_pause_until + RECOVERY_DURATION)
@@ -1698,6 +1865,21 @@ def _persist_source_pause(
                 (reason, code, detail_json),
             )
     _notify_rate_waiters()
+    _notify_views()
+
+
+def _launch_interval(now, recent_3m, recent_10m):
+    normal = REQUEST_INTERVAL * _adaptive_scale(recent_3m, recent_10m)
+    if now >= source_recovery_until:
+        return normal
+    successes = _passive_successes
+    if successes is None or successes < 6:
+        return max(normal, RECOVERY_INTERVAL)
+    if successes < 18:
+        return max(normal, RECOVERY_INTERVAL / 2)
+    if successes < 48:
+        return max(normal, RECOVERY_INTERVAL / 4)
+    return normal
 
 
 def _wait_for_source(should_continue):
@@ -1712,10 +1894,7 @@ def _wait_for_source(should_continue):
                 raise TaskAborted()
             now = time.monotonic()
             recent_3m, recent_10m = _prune_launch_history(now)
-            if now < source_recovery_until:
-                base_interval = max(REQUEST_INTERVAL, RECOVERY_INTERVAL)
-            else:
-                base_interval = REQUEST_INTERVAL * _adaptive_scale(recent_3m, recent_10m)
+            base_interval = _launch_interval(now, recent_3m, recent_10m)
             if jitter is None:
                 jitter = _sample_jitter(base_interval, recent_3m)
             interval = base_interval + jitter
@@ -1729,21 +1908,31 @@ def _wait_for_source(should_continue):
                     admitted = time.monotonic()
                     last_call = admitted
                     _launch_history.append(admitted)
-                break
+                return admitted
             rate_cond.wait(timeout=min(wait, 60))
 
 
 def _request_flights_result(params, should_continue, *, expected=None, on_http_attempt=None) -> SourceParseResult:
     global source_pause_until, source_pause_code, source_pause_reason, source_pause_source
-    exp_o = expected[0] if expected else None
-    exp_d = expected[1] if expected else None
+    global _passive_successes
+    raw_o = expected[0] if expected else None
+    raw_d = expected[1] if expected else None
     exp_day = expected[2] if expected else None
     exp_ret = expected[3] if expected else None
-    key = tuple(expected) if expected else None
+    exp_o = raw_o if isinstance(raw_o, str) else None
+    exp_d = raw_d if isinstance(raw_d, str) else None
+    exp_origs = None if isinstance(raw_o, str) or raw_o is None else tuple(raw_o)
+    exp_dests = None if isinstance(raw_d, str) or raw_d is None else tuple(raw_d)
+    if expected:
+        key_o = exp_o if exp_o is not None else ','.join(exp_origs or ())
+        key_d = exp_d if exp_d is not None else ','.join(exp_dests or ())
+        key = (key_o, key_d, exp_day or '', exp_ret or '')
+    else:
+        key = None
 
     for attempt_idx in range(2):
         attempt_num = attempt_idx + 1
-        _wait_for_source(should_continue)
+        admitted = _wait_for_source(should_continue)
         if on_http_attempt is not None:
             on_http_attempt()
         client = _get_http_client()
@@ -1756,6 +1945,14 @@ def _request_flights_result(params, should_continue, *, expected=None, on_http_a
                     params=params,
                     headers={'Cookie': 'SOCS=CAI'},
                 )
+        except (RequestError, BodyError, TimeoutError, ConnectionError) as exc:
+            _reset_http_client(client)
+            if not attempt_idx:
+                continue
+            message = 'Connessione a Google Flights interrotta. Verifica la rete e scegli Riprendi.'
+            diag = SourceDiagnostic(outcome=OUTCOME_INCOMPLETE_PAGE, code='network_error',
+                                    attempt=attempt_num, key=key, message=message)
+            raise SourceResponseError(message, diagnostic=diag) from exc
         except Exception:
             _reset_http_client(client)
             raise
@@ -1822,27 +2019,32 @@ def _request_flights_result(params, should_continue, *, expected=None, on_http_a
             )
             raise ConsentRequiredError(msg, diagnostic=diag)
 
-        if res.status_code == 503:
+        if res.status_code in (408, 500, 502, 504) and not parsed_ra and not attempt_idx:
+            _reset_http_client(client)
+            continue
+
+        if res.status_code == 503 or (res.status_code in (408, 500, 502, 504) and parsed_ra):
             _reset_http_client(client)
             pause = parsed_ra if (parsed_ra is not None and parsed_ra > 0) else INCOMPLETE_PAGE_PAUSE
             pause_src = 'provider_retry_after' if (parsed_ra is not None and parsed_ra > 0) else 'internal_limit'
-            msg = 'Fonte non disponibile: HTTP 503'
+            msg = f'Fonte non disponibile: HTTP {res.status_code}'
+            code = f'http_{res.status_code}'
             diag = SourceDiagnostic(
                 outcome=OUTCOME_RESTRICTION,
-                code='http_503',
+                code=code,
                 attempt=attempt_num,
                 key=key,
                 fields=('http',),
-                http_status=503,
+                http_status=res.status_code,
                 retry_after_seconds=parsed_ra,
                 message=msg,
             )
             _persist_source_pause(
                 pause,
                 recovery=True,
-                code='http_503',
+                code=code,
                 reason=msg,
-                http_status=503,
+                http_status=res.status_code,
                 retry_after=parsed_ra,
                 pause_source=pause_src,
                 global_block=True,
@@ -1869,6 +2071,8 @@ def _request_flights_result(params, should_continue, *, expected=None, on_http_a
                 html,
                 expected_origin=exp_o,
                 expected_destination=exp_d,
+                expected_origins=exp_origs,
+                expected_destinations=exp_dests,
                 expected_date=exp_day,
                 expected_return_date=exp_ret,
                 attempt=attempt_num,
@@ -1969,6 +2173,14 @@ def _request_flights_result(params, should_continue, *, expected=None, on_http_a
         if result.outcome in (OUTCOME_CALLBACK_ERROR, OUTCOME_UNKNOWN_SCHEMA):
             raise_for_parse_result(result)
 
+        if _passive_successes is not None:
+            with rate_cond:
+                if (_passive_successes is not None and admitted is not None
+                        and source_pause_until <= admitted < source_recovery_until):
+                    if result.outcome in (OUTCOME_VERIFIED_OFFERS, OUTCOME_CONFIRMED_EMPTY, OUTCOME_UNPRICED_FLIGHTS):
+                        _passive_successes += 1
+                    else:
+                        _passive_successes = 0
         return result
 
 
@@ -1999,8 +2211,9 @@ def _fetch_google_offers_detailed(t, should_continue, *, on_http_attempt=None) -
 
     stamp = dt.datetime.now(dt.timezone.utc).isoformat()
     offers = []
+    url = q.url() if result.flights else ''
     for f in result.flights:
-        if not isinstance(f.price, (int, float)) or f.price <= 0 or not f.flights:
+        if not valid_price(f.price) or not f.flights:
             continue
         segments = [asdict(s) for s in f.flights]
         if segments[0]['from_airport']['code'] != o or segments[-1]['to_airport']['code'] != d:
@@ -2017,7 +2230,7 @@ def _fetch_google_offers_detailed(t, should_continue, *, on_http_attempt=None) -
                 'destination': d,
                 'date': day,
                 'return_date': ret,
-                'url': q.url(),
+                'url': url,
                 'found_at': stamp,
                 'stops': len(segments) - 1,
                 'kind': 'roundtrip' if ret else 'oneway',
@@ -2061,6 +2274,60 @@ def _fetch_google_offers(t, should_continue):
     return offers
 
 
+def _decode_cache(raw, outcome: str | None, task=None) -> tuple[list[dict], str] | None:
+    """A malformed cache row is a miss. It cannot certify an empty route."""
+    try:
+        offers = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(offers, list):
+        return None
+    if outcome is None:
+        outcome = OUTCOME_VERIFIED_OFFERS if offers else 'cached_legacy'
+    if outcome not in (OUTCOME_VERIFIED_OFFERS, OUTCOME_CONFIRMED_EMPTY, OUTCOME_UNPRICED_FLIGHTS, 'cached_legacy'):
+        return None
+    if bool(offers) != (outcome == OUTCOME_VERIFIED_OFFERS):
+        return None
+    for offer in offers:
+        if not isinstance(offer, dict):
+            return None
+        if not valid_price(offer.get('price')):
+            return None
+        if task is not None and (offer.get('origin'), offer.get('destination'), offer.get('date'),
+                                 offer.get('return_date') or '') != tuple(task):
+            return None
+        if task is not None and offer.get('kind') != ('roundtrip' if task[3] else 'oneway'):
+            return None
+        segments = offer.get('segments')
+        airlines = offer.get('airlines', [])
+        if not isinstance(segments, list) or not segments:
+            return None
+        if not isinstance(airlines, list) or not all(isinstance(name, str) for name in airlines):
+            return None
+        if not all(isinstance(offer.get(k, ''), str) for k in ('url', 'found_at')):
+            return None
+        stops = offer.get('stops', len(segments) - 1)
+        if type(stops) is not int or stops != len(segments) - 1:
+            return None
+        try:
+            if (segments[0]['from_airport']['code'] != offer['origin']
+                    or segments[-1]['to_airport']['code'] != offer['destination']
+                    or _fmt_date(segments[0]['departure']['date']) != offer['date']):
+                return None
+            for segment in segments:
+                for endpoint in ('from_airport', 'to_airport'):
+                    code = segment[endpoint]['code']
+                    if not isinstance(code, str) or len(code) != 3 or not code.isascii() or not code.isalpha():
+                        return None
+                for endpoint in ('departure', 'arrival'):
+                    point = segment[endpoint]
+                    if not _fmt_date(point['date']) or not _fmt_time(point['time']):
+                        return None
+        except (KeyError, IndexError, TypeError, ValueError, OverflowError):
+            return None
+    return offers, outcome
+
+
 def _read_cache_entry(conn: sqlite3.Connection, key: str, not_before: float = 0.0) -> tuple[list[dict], str] | None:
     row = conn.execute(
         """
@@ -2073,13 +2340,7 @@ def _read_cache_entry(conn: sqlite3.Connection, key: str, not_before: float = 0.
     ).fetchone()
     if not row:
         return None
-    offers = json.loads(row[0])
-    meta_outcome = row[1]
-    if meta_outcome:
-        return offers, meta_outcome
-    if offers:
-        return offers, OUTCOME_VERIFIED_OFFERS
-    return offers, 'cached_legacy'
+    return _decode_cache(row[0], row[1], json.loads(key)[1:5])
 
 
 def _write_cache_entry(key: str, offers: list[dict], outcome: str) -> None:
@@ -2159,248 +2420,39 @@ _DEFAULT_QUERY = query
 # Compact Result Index, Pairing, Deduplication & Lazy Page Materialization
 # ---------------------------------------------------------------------------
 
-KIND_RANK = {'oneway': 0, 'roundtrip': 1, 'split': 2}
-
-
-@dataclass(frozen=True, slots=True)
-class CompactOffer:
-    row_id: int
-    kind: str
-    origin: str
-    destination: str
-    dep_date: str
-    dep_ord: int
-    ret_date: str
-    price: float
-    stops: int
-    flight_key: str
-    dep_airport: str
-    arr_airport: str
-    dep_dt: str
-    arr_dt: str
-    found_at: str
-
-
-@dataclass(frozen=True, slots=True)
-class ResultIndex:
-    # Compact sorted entries:
-    # (price, dep_date, ret_date, kind_rank, origin, destination, stops,
-    #  out_flight_key, ret_flight_key, out_row_id, ret_row_id)
-    entries: tuple[tuple, ...]
-    total_results: int
-    best_price: float | None
-    uncertain_excluded: int
-
-
-def _compact_index_from_offers(
-    parameters: dict,
-    compact_offers: list[CompactOffer],
-    direct: bool = False,
-) -> ResultIndex:
-    roundtrip = bool(parameters.get('roundtrip', True))
-    origins_set = set(parameters.get('origins') or ())
-    destinations_set = set(parameters.get('destinations') or ())
-    start_date = parameters.get('start', '')
-    end_date = parameters.get('end', '')
-
-    # Deduplicate legs by canonical flight_key, retaining minimum price (then earliest found_at, lowest row_id).
-    best_oneway: dict[str, CompactOffer] = {}
-    best_roundtrip: dict[str, CompactOffer] = {}
-
-    for item in compact_offers:
-        if item.kind == 'oneway':
-            if direct and item.stops != 0:
-                continue
-            prev = best_oneway.get(item.flight_key)
-            if prev is None or (item.price, item.found_at, item.row_id) < (prev.price, prev.found_at, prev.row_id):
-                best_oneway[item.flight_key] = item
-        elif item.kind == 'roundtrip':
-            if direct:
-                continue
-            prev = best_roundtrip.get(item.flight_key)
-            if prev is None or (item.price, item.found_at, item.row_id) < (prev.price, prev.found_at, prev.row_id):
-                best_roundtrip[item.flight_key] = item
-
-    # Assign dense integer ranks matching exact lexicographic flight_key order (fast sort & lower memory).
-    all_keys = sorted({item.flight_key for item in best_oneway.values()} | {item.flight_key for item in best_roundtrip.values()})
-    key_rank = {k: i for i, k in enumerate(all_keys)}
-    all_codes = sorted(origins_set | destinations_set | {item.origin for item in best_oneway.values()} | {item.destination for item in best_oneway.values()} | {item.origin for item in best_roundtrip.values()} | {item.destination for item in best_roundtrip.values()})
-    code_rank = {c: i for i, c in enumerate(all_codes)}
-    ret_ord_cache: dict[str, int] = {'': 0}
-
-    def _ret_ord(date_str: str) -> int:
-        val = ret_ord_cache.get(date_str)
-        if val is None:
-            val = dt.date.fromisoformat(date_str).toordinal()
-            ret_ord_cache[date_str] = val
-        return val
-
-    entries: list[tuple] = []
-    uncertain_excluded = 0
-
-    if not roundtrip:
-        for item in best_oneway.values():
-            entries.append(
-                (
-                    item.price,
-                    item.dep_ord,
-                    0,
-                    KIND_RANK['oneway'],
-                    code_rank[item.origin],
-                    code_rank[item.destination],
-                    item.stops,
-                    key_rank[item.flight_key],
-                    -1,
-                    item.row_id,
-                    0,
-                )
-            )
-    else:
-        for item in best_roundtrip.values():
-            entries.append(
-                (
-                    item.price,
-                    item.dep_ord,
-                    _ret_ord(item.ret_date),
-                    KIND_RANK['roundtrip'],
-                    code_rank[item.origin],
-                    code_rank[item.destination],
-                    item.stops,
-                    key_rank[item.flight_key],
-                    -1,
-                    item.row_id,
-                    0,
-                )
-            )
-
-        min_nights = int(parameters.get('min') or 1)
-        max_nights = int(parameters.get('max') or 90)
-        openjaw = bool(parameters.get('openjaw', False))
-        alternate = bool(parameters.get('alternate', False))
-
-        # Index return legs by (origin, destination, dep_ord) and precompute UTC departure intervals once per leg.
-        back_index: dict[tuple[str, str, int], list[tuple[CompactOffer, tuple[int, int] | None, int]]] = {}
-        outbound_legs: list[tuple[CompactOffer, tuple[int, int] | None, int, int, int]] = []
-
-        for item in best_oneway.values():
-            if item.origin in destinations_set and item.destination in origins_set:
-                dep_iv = local_to_utc_interval(item.dep_airport, item.dep_dt)
-                back_index.setdefault((item.origin, item.destination, item.dep_ord), []).append(
-                    (item, dep_iv, key_rank[item.flight_key])
-                )
-            if (
-                item.origin in origins_set
-                and item.destination in destinations_set
-                and start_date <= item.dep_date <= end_date
-            ):
-                arr_iv = local_to_utc_interval(item.arr_airport, item.arr_dt)
-                outbound_legs.append(
-                    (item, arr_iv, code_rank[item.origin], code_rank[item.destination], key_rank[item.flight_key])
-                )
-
-        dest_list = list(parameters.get('destinations') or ())
-        orig_list = list(parameters.get('origins') or ())
-        split_rank = KIND_RANK['split']
-        append_entry = entries.append
-
-        for a, a_arr_iv, a_orig_r, a_dest_r, a_key_r in outbound_legs:
-            ro_choices = dest_list if openjaw else (a.destination,)
-            rd_choices = orig_list if alternate else (a.origin,)
-            lo_ord = a.dep_ord + min_nights
-            hi_ord = a.dep_ord + max_nights
-            a_price = a.price
-            a_dep_ord = a.dep_ord
-            a_stops = a.stops
-            a_row_id = a.row_id
-            for ro in ro_choices:
-                for rd in rd_choices:
-                    if ro == rd:
-                        continue
-                    for ret_ord in range(lo_ord, hi_ord + 1):
-                        candidates = back_index.get((ro, rd, ret_ord))
-                        if not candidates:
-                            continue
-                        if a_arr_iv is None:
-                            uncertain_excluded += len(candidates)
-                            continue
-                        arr_min, arr_max = a_arr_iv
-                        for b, b_dep_iv, b_key_r in candidates:
-                            if b_dep_iv is None:
-                                uncertain_excluded += 1
-                            elif b_dep_iv[0] > arr_max:
-                                append_entry(
-                                    (
-                                        round(a_price + b.price, 2),
-                                        a_dep_ord,
-                                        ret_ord,
-                                        split_rank,
-                                        a_orig_r,
-                                        a_dest_r,
-                                        a_stops if a_stops >= b.stops else b.stops,
-                                        a_key_r,
-                                        b_key_r,
-                                        a_row_id,
-                                        b.row_id,
-                                    )
-                                )
-                            elif b_dep_iv[1] > arr_min:
-                                uncertain_excluded += 1
-
-    entries.sort()
-    best_price = entries[0][0] if entries else None
-    return ResultIndex(
-        entries=tuple(entries),
-        total_results=len(entries),
-        best_price=best_price,
-        uncertain_excluded=uncertain_excluded,
-    )
+def _compact_index_from_offers(parameters, compact_offers, direct=False) -> ResultIndex:
+    return build_index(parameters, compact_offers, direct, local_to_utc_interval)
 
 
 def build_result_index(conn: sqlite3.Connection, search_id: str, parameters: dict, direct: bool = False) -> ResultIndex:
-    """Build compact sorted index from SQLite without loading segments_json."""
+    """Stream only compact data. The page query loads segments for the selected rows."""
+    filters = "AND kind = 'oneway' AND stops = 0" if direct else ""
     rows = conn.execute(
-        """
+        f"""
         SELECT id, kind, origin, destination, dep_date, ret_date, price, stops,
                flight_key, dep_airport, arr_airport, dep_dt, arr_dt, found_at
         FROM search_offers
-        WHERE search_id = ?
+        WHERE search_id = ? {filters}
         """,
         (search_id,),
-    ).fetchall()
+    )
 
-    compact_offers: list[CompactOffer] = []
-    ord_cache: dict[str, int] = {}
-    for row in rows:
-        dep_date = row[4]
-        dep_ord = ord_cache.get(dep_date)
-        if dep_ord is None:
-            dep_ord = dt.date.fromisoformat(dep_date).toordinal() if dep_date else 0
-            ord_cache[dep_date] = dep_ord
-        compact_offers.append(
-            CompactOffer(
-                row_id=row[0],
-                kind=row[1],
-                origin=row[2],
-                destination=row[3],
-                dep_date=dep_date,
-                dep_ord=dep_ord,
-                ret_date=row[5],
-                price=row[6],
-                stops=row[7],
-                flight_key=row[8],
-                dep_airport=row[9],
-                arr_airport=row[10],
-                dep_dt=row[11],
-                arr_dt=row[12],
-                found_at=row[13],
-            )
-        )
-    return _compact_index_from_offers(parameters, compact_offers, direct=direct)
+    def compact_offers():
+        ordinals = {'': 0}
+        for row in rows:
+            day = row[4]
+            if day not in ordinals:
+                ordinals[day] = dt.date.fromisoformat(day).toordinal()
+            yield CompactOffer(*row[:5], ordinals[day], *row[5:])
+
+    return _compact_index_from_offers(parameters, compact_offers(), direct=direct)
 
 
-_result_cache: OrderedDict[tuple[str, str, bool], tuple[int, ResultIndex]] = OrderedDict()
+_result_cache: OrderedDict[tuple[str, str, bool, float | None], tuple[int, ResultIndex]] = OrderedDict()
 _result_cache_lock = threading.Lock()
 _RESULT_CACHE_SIZE = 24
+_RESULT_CACHE_RUNS = 150_000
+_build_locks = [threading.Lock() for _ in range(32)]
 
 
 def clear_result_cache() -> None:
@@ -2409,24 +2461,31 @@ def clear_result_cache() -> None:
     clear_structural_errors()
 
 
-def result_snapshot(conn: sqlite3.Connection, meta: dict, direct: bool) -> ResultIndex:
-    key = (str(DB), meta['id'], direct)
-    revision = meta['revision']
-    with _result_cache_lock:
-        cached = _result_cache.get(key)
-        if cached is not None and cached[0] == revision:
-            _result_cache.move_to_end(key)
-            return cached[1]
-
-    snapshot = build_result_index(conn, meta['id'], meta['parameters'], direct=direct)
-    with _result_cache_lock:
-        cached = _result_cache.get(key)
-        if cached is None or cached[0] <= revision:
-            _result_cache[key] = (revision, snapshot)
-            _result_cache.move_to_end(key)
-            if len(_result_cache) > _RESULT_CACHE_SIZE:
-                _result_cache.popitem(last=False)
-    return snapshot
+def result_snapshot(conn: sqlite3.Connection, meta: dict, direct: bool, *, expand_budget=False) -> ResultIndex:
+    parameters = meta['parameters']
+    if expand_budget and parameters.get('max_price') is not None:
+        parameters = dict(parameters, max_price=None)
+    key = (str(DB), meta['id'], direct, parameters.get('max_price'))
+    revision = meta['offers_revision']
+    # Multiple tabs requesting the same cold view share one build. The bounded
+    # set of locks is independent of the worker and of the SQLite write lock.
+    with _build_locks[hash(key) % len(_build_locks)]:
+        with _result_cache_lock:
+            cached = _result_cache.get(key)
+            if cached is not None and cached[0] == revision:
+                _result_cache.move_to_end(key)
+                return cached[1]
+        snapshot = build_result_index(conn, meta['id'], parameters, direct=direct)
+        with _result_cache_lock:
+            cached = _result_cache.get(key)
+            if cached is None or cached[0] <= revision:
+                _result_cache[key] = (revision, snapshot)
+                _result_cache.move_to_end(key)
+                runs = sum(len(idx.runs) for _, idx in _result_cache.values())
+                while len(_result_cache) > 1 and (len(_result_cache) > _RESULT_CACHE_SIZE or runs > _RESULT_CACHE_RUNS):
+                    _, (_, evicted) = _result_cache.popitem(last=False)
+                    runs -= len(evicted.runs)
+        return snapshot
 
 
 def _materialize_entry(entry: tuple, offer_map: dict[int, dict]) -> dict:
@@ -2439,7 +2498,7 @@ def _materialize_entry(entry: tuple, offer_map: dict[int, dict]) -> dict:
     b = offer_map[ret_id]
     return {
         'kind': 'split',
-        'price': entry[0],
+        'price': entry[0] / 100,
         'origin': a['origin'],
         'destination': a['destination'],
         'date': a['date'],
@@ -2475,6 +2534,13 @@ def materialize_page(conn: sqlite3.Connection, entries: tuple[tuple, ...] | list
     ).fetchall()
 
     offer_map = {r[0]: _row_to_offer(r[1:]) for r in rows}
+    for offer in offer_map.values():
+        # Wall clock subtraction is wrong for different time zones and DST.
+        dep, arr, start, end = _extract_offer_endpoints(offer)
+        a = local_to_utc_interval(dep, start)
+        b = local_to_utc_interval(arr, end)
+        if a and b and a[0] == a[1] and b[0] == b[1] and b[0] > a[0]:
+            offer['duration_minutes'] = (b[0] - a[0]) // 60
     return [_materialize_entry(entry, offer_map) for entry in entries]
 
 
@@ -2515,7 +2581,7 @@ def combine_with_meta(j: dict, direct: bool = False) -> tuple[list[dict], int]:
         )
 
     index = _compact_index_from_offers(j.get('parameters') or {}, compact_offers, direct=direct)
-    results = [_materialize_entry(entry, offer_map) for entry in index.entries]
+    results = [_materialize_entry(entry, offer_map) for entry in index.page(0, index.total_results)]
     return results, index.uncertain_excluded
 
 
@@ -2592,85 +2658,66 @@ def _analyze_split_dependencies(
     alternate = bool(parameters.get('alternate', False))
     busy_set = set(busy)
 
-    ow_map: dict[tuple[str, str, str], tuple[int, str, str | None]] = {}
+    # Group dates once by the actual constraints. When both airports are
+    # flexible all routes share the same three sorted lists. Count the required
+    # outbound dates by bisection, including any missing legacy tasks.
+    pending = defaultdict(list)
+    empty = defaultdict(list)
+    priced = defaultdict(list)
+    returns = defaultdict(list)
     busy_outbound_exists = False
+    seen = set()
     for idx, o, d, day, status, outcome in rows:
-        ow_map[(o, d, day)] = (idx, status, outcome)
-        if (
-            idx in busy_set
-            and status == 'pending'
-            and o in origins_set
-            and d in destinations_set
-            and o != d
-            and start_str <= day <= end_str
-        ):
-            busy_outbound_exists = True
+        if o in origins_set and d in destinations_set and o != d and start_str <= day <= end_str:
+            if (o, d, day) in seen:
+                continue
+            seen.add((o, d, day))
+            group = ('' if alternate else o, '' if openjaw else d)
+            if status == 'pending':
+                pending[group].append(day)
+                busy_outbound_exists |= idx in busy_set
+            elif status == 'done' and outcome == OUTCOME_CONFIRMED_EMPTY:
+                empty[group].append(day)
+            elif status == 'done' and outcome == OUTCOME_VERIFIED_OFFERS:
+                priced[group].append(day)
+        elif status == 'pending' and idx not in busy_set and o in destinations_set and d in origins_set:
+            returns[('' if alternate else d, '' if openjaw else o), day].append(idx)
+    for groups in (pending, empty, priced):
+        for days in groups.values():
+            days.sort()
 
-    date_iso_cache: dict[int, str] = {}
-
-    def _ord_iso(ordinal: int) -> str:
-        val = date_iso_cache.get(ordinal)
-        if val is None:
-            val = dt.date.fromordinal(ordinal).isoformat()
-            date_iso_cache[ordinal] = val
-        return val
-
-    superfluous_indices: list[int] = []
-    wait_for_outbound_indices: set[int] = set()
-
-    # Flexible returns on the same day often depend on exactly the same set of
-    # outbounds. Evaluate that set once per snapshot, including after a retry.
-    return_groups: dict[tuple[str, str, str], list[int]] = {}
-    for idx, ro, rd, rday, status, _ in rows:
-        if status != 'pending' or idx in busy_set:
+    all_pairs = len(origins_set) * len(destinations_set) - len(origins_set & destinations_set)
+    dates = [dt.date.fromordinal(i).isoformat() for i in range(start_ord, end_ord + 1)]
+    superfluous_indices, wait_for_outbound_indices = [], set()
+    for (group, day), indices in returns.items():
+        first = dt.date.fromisoformat(day).toordinal() - start_ord
+        lo, hi = max(0, first - max_nights), min(len(dates) - 1, first - min_nights)
+        if lo > hi:
             continue
-        # Never prune or delay a key that is also needed as an outbound leg (handles overlapping airports).
-        if ro in origins_set and rd in destinations_set and ro != rd and start_str <= rday <= end_str:
-            continue
-        group = ('' if openjaw else ro, '' if alternate else rd, rday)
-        return_groups.setdefault(group, []).append(idx)
-
-    for (ro, rd, rday), indices in return_groups.items():
-        compat_origins = origins if alternate else ([rd] if rd in origins_set else [])
-        compat_dests = destinations if openjaw else ([ro] if ro in destinations_set else [])
-        if not compat_origins or not compat_dests:
-            continue
-        rday_ord = dt.date.fromisoformat(rday).toordinal()
-        lo_ord = max(start_ord, rday_ord - max_nights)
-        hi_ord = min(end_ord, rday_ord - min_nights)
-        if lo_ord > hi_ord:
-            # No compatible outbound dates: never vacuously mark superfluous.
+        o, d = group
+        if alternate and openjaw:
+            pairs = all_pairs
+        elif alternate:
+            pairs = len(origins_set) - (d in origins_set)
+        elif openjaw:
+            pairs = len(destinations_set) - (o in destinations_set)
+        else:
+            pairs = int(o != d)
+        if not pairs:
             continue
 
-        compat_count = 0
-        all_confirmed_empty = True
-        has_verified_offer = False
-        has_pending_outbound = False
+        def count(groups):
+            days = groups.get(group)
+            if not days:
+                return 0
+            return bisect_right(days, dates[hi]) - bisect_left(days, dates[lo])
 
-        for o in compat_origins:
-            for d in compat_dests:
-                if o == d:
-                    continue
-                for d_ord in range(lo_ord, hi_ord + 1):
-                    compat_count += 1
-                    entry = ow_map.get((o, d, _ord_iso(d_ord)))
-                    if entry is None:
-                        all_confirmed_empty = False
-                        continue
-                    _, dep_status, dep_outcome = entry
-                    if dep_status != 'done' or dep_outcome != OUTCOME_CONFIRMED_EMPTY:
-                        all_confirmed_empty = False
-                    if dep_status == 'done' and dep_outcome == OUTCOME_VERIFIED_OFFERS:
-                        has_verified_offer = True
-                    if dep_status == 'pending':
-                        has_pending_outbound = True
-
-        if compat_count == 0:
+        if count(priced):
             continue
-        if all_confirmed_empty:
-            superfluous_indices.extend(indices)
-        elif not has_verified_offer and has_pending_outbound:
+        if count(pending):
             wait_for_outbound_indices.update(indices)
+        elif count(empty) == pairs * (hi - lo + 1):
+            superfluous_indices.extend(indices)
 
     return superfluous_indices, wait_for_outbound_indices, busy_outbound_exists
 
@@ -2708,6 +2755,8 @@ def _mark_superfluous_tasks(conn: sqlite3.Connection, search_id: str, indices: l
                 """,
                 (marked, marked, search_id),
             )
+    if marked:
+        _notify_views(search_id)
     return marked
 
 
@@ -2742,6 +2791,7 @@ def _finalize_if_no_pending(conn: sqlite3.Connection, search_id: str, busy_count
                     state.retry_at = max(state.retry_at, time.monotonic() + CALLBACK_BACKOFF[state.retry_round])
                     state.retry_round += 1
                     conn.execute('UPDATE searches SET revision = revision + 1 WHERE id = ?', (search_id,))
+                    _notify_views(search_id)
                     wake_worker()
                     return
             msg = _deferred_message(counts['deferred'])
@@ -2754,6 +2804,7 @@ def _finalize_if_no_pending(conn: sqlite3.Connection, search_id: str, busy_count
                 """,
                 (msg, search_id),
             )
+    _notify_views(search_id)
 
 
 def run_task(
@@ -2904,6 +2955,65 @@ def run_task(
         wake_worker()
 
 
+def _consume_cache(conn, search_id, rows, not_before, *, skip_active=False, parameters: dict | None = None):
+    """Decode outside the writer lock. Commit small batches so cancellation stays responsive."""
+    candidates = {_task_cache_key(row[1:], parameters): row for row in rows}
+    if not candidates:
+        return set(), False
+    placeholders = ','.join('?' for _ in candidates)
+    hits = conn.execute(
+        f"""
+        SELECT c.key, c.data, m.outcome
+        FROM cache c LEFT JOIN cache_meta m ON m.key = c.key AND m.stamp = c.stamp
+        WHERE c.key IN ({placeholders}) AND c.stamp > ?
+        """,
+        (*candidates, _cache_cutoff(not_before)),
+    )
+    cached = {}
+    confirmed_empty = False
+    for key, raw, meta_outcome in hits:
+        index, *task = candidates[key]
+        item = _decode_cache(raw, meta_outcome, task)
+        if item is not None:
+            cached[index] = item
+            confirmed_empty |= not task[3] and item[1] == OUTCOME_CONFIRMED_EMPTY
+
+    for batch in batched(cached.items(), CACHE_BATCH_SIZE):
+        with write_lock, _tx(conn):
+            if not _search_is_running(search_id, conn):
+                break
+            if skip_active:
+                with _in_flight_lock:
+                    busy = set(_in_flight_tasks.get(search_id, ()))
+            now = time.time()
+            for index, (offers, outcome) in batch:
+                if skip_active and index in busy:
+                    continue
+                _store_task_result(conn, search_id, index, offers, True, now, outcome=outcome)
+    if cached:
+        _notify_views(search_id)
+    return set(cached), confirmed_empty
+
+
+def _scan_cache(conn, search_id, busy, after, *, include_saved=False):
+    """One bounded sweep on activation, including hits behind a long run of misses."""
+    row = conn.execute('SELECT parameters_json, started_at FROM searches WHERE id = ?', (search_id,)).fetchone()
+    parameters = json.loads(row[0])
+    not_before = row[1] if not include_saved and parameters.get('refresh_prices') else 0
+    if not conn.execute('SELECT 1 FROM cache WHERE stamp > ? LIMIT 1', (_cache_cutoff(not_before),)).fetchone():
+        return None
+    rows = conn.execute("""
+        SELECT task_index, origin, destination, dep_date, ret_date
+        FROM search_tasks WHERE search_id = ? AND status = 'pending' AND task_index > ?
+        ORDER BY task_index LIMIT ?
+    """, (search_id, after, CACHE_SCAN_SIZE)).fetchall()
+    _consume_cache(
+        conn, search_id, (r for r in rows if r[0] not in busy), not_before,
+        skip_active=include_saved, parameters=parameters,
+    )
+    return rows[-1][0] if len(rows) == CACHE_SCAN_SIZE else None
+
+
 def _next_tasks(conn: sqlite3.Connection, search_id: str, busy: list[int]) -> deque:
     """Prune superfluous split returns, consume fresh cache hits, and return prioritized network candidates."""
     meta_row = conn.execute(
@@ -2937,35 +3047,26 @@ def _next_tasks(conn: sqlite3.Connection, search_id: str, busy: list[int]) -> de
     if not rows:
         return deque()
 
-    # If return-only one-way legs are waiting on pending compatible outbounds, fetch ready outbounds
-    # and round-trip tasks before delayed return-only legs so confirmed-empty routes prune cleanly.
+    # Preserve the initial A/R probe. A delayed return must not move this
+    # first useful quote behind hundreds of outbound tasks. Stop scanning as
+    # soon as enough ready rows have been found.
     if wait_for_outbound and any(r[0] in wait_for_outbound for r in rows):
-        ow_rows = conn.execute(
+        ready, delayed = [], []
+        for row in conn.execute(
             f"""
             SELECT task_index, origin, destination, dep_date, ret_date
-            FROM search_tasks
-            WHERE search_id = ? AND status = 'pending' AND ret_date = '' {exclude}
+            FROM search_tasks WHERE search_id = ? AND status = 'pending' {exclude}
             ORDER BY task_index
-            """,
-            (search_id, *busy),
-        ).fetchall()
-        ready_ow = [r for r in ow_rows if r[0] not in wait_for_outbound]
-        delayed_ow = [r for r in ow_rows if r[0] in wait_for_outbound]
-        prioritized = list(ready_ow[:CACHE_BATCH_SIZE])
-        if len(prioritized) < CACHE_BATCH_SIZE:
-            rt_rows = conn.execute(
-                f"""
-                SELECT task_index, origin, destination, dep_date, ret_date
-                FROM search_tasks
-                WHERE search_id = ? AND status = 'pending' AND ret_date != '' {exclude}
-                ORDER BY task_index LIMIT ?
-                """,
-                (search_id, *busy, CACHE_BATCH_SIZE - len(prioritized)),
-            ).fetchall()
-            prioritized.extend(rt_rows)
-        if len(prioritized) < CACHE_BATCH_SIZE:
-            prioritized.extend(delayed_ow[: CACHE_BATCH_SIZE - len(prioritized)])
-        rows = prioritized
+            """, (search_id, *busy)
+        ):
+            if row[0] in wait_for_outbound:
+                if len(delayed) < CACHE_BATCH_SIZE:
+                    delayed.append(row)
+            else:
+                ready.append(row)
+                if len(ready) == CACHE_BATCH_SIZE:
+                    break
+        rows = (ready + delayed)[:CACHE_BATCH_SIZE]
 
     # Once we reach round-trip tasks (beyond initial probes), prioritize routes whose one-way legs are cheapest
     # and defer empty-leg routes to the tail so budget-friendly round-trip fares surface first (never excluding A/R).
@@ -3011,64 +3112,23 @@ def _next_tasks(conn: sqlite3.Connection, search_id: str, busy: list[int]) -> de
                   t.task_index ASC
                 LIMIT ?
                 """,
-                (search_id, search_id, *busy, CACHE_BATCH_SIZE),
+                (search_id, search_id, *busy, CACHE_SCAN_SIZE),
             ).fetchall()
 
-    candidates = [(row[0], row[1:], cache_key(row[1:])) for row in rows]
-    keys = [key for _, _, key in candidates]
-    placeholders = ','.join('?' for _ in keys)
-    cached_rows = conn.execute(
-        f"""
-        SELECT c.key, c.data, m.outcome
-        FROM cache c
-        LEFT JOIN cache_meta m ON m.key = c.key AND m.stamp = c.stamp
-        WHERE c.key IN ({placeholders}) AND c.stamp > ?
-        """,
-        (*keys, _cache_cutoff(meta_row[2] if parameters.get('refresh_prices') else 0.0)),
-    ).fetchall()
-    cached = {r[0]: (r[1], r[2]) for r in cached_rows}
+    cached, consumed_empty = _consume_cache(
+        conn, search_id, rows, meta_row[2] if parameters.get('refresh_prices') else 0.0, parameters=parameters
+    )
     if cached:
-        consumed_confirmed_empty_ow = False
-        with write_lock, _tx(conn):
-            status = conn.execute('SELECT status FROM searches WHERE id = ?', (search_id,)).fetchone()
-            if not status or status[0] != 'running':
-                return deque()
-            completed_at = time.time()
-            for index, task_tuple, key in candidates:
-                if key in cached:
-                    raw_data, meta_outcome = cached[key]
-                    offers = json.loads(raw_data)
-                    if meta_outcome:
-                        outcome = meta_outcome
-                    elif offers:
-                        outcome = OUTCOME_VERIFIED_OFFERS
-                    else:
-                        outcome = 'cached_legacy'
-                    if outcome == OUTCOME_CONFIRMED_EMPTY and task_tuple[3] == '':
-                        consumed_confirmed_empty_ow = True
-                    _store_task_result(
-                        conn,
-                        search_id,
-                        index,
-                        offers,
-                        True,
-                        completed_at,
-                        outcome=outcome,
-                        http_attempts=0,
-                    )
-        # Immediately prune any return legs unlocked by cached confirmed-empty outbounds.
-        if consumed_confirmed_empty_ow:
-            extra_superfluous, wait_for_outbound, busy_outbound_exists = _analyze_split_dependencies(
+        if consumed_empty:
+            extra, wait_for_outbound, busy_outbound_exists = _analyze_split_dependencies(
                 conn, search_id, parameters, busy
             )
-            if extra_superfluous:
-                _mark_superfluous_tasks(conn, search_id, extra_superfluous)
-                extra_set = set(extra_superfluous)
-                candidates = [c for c in candidates if c[0] not in extra_set]
-        # More hits may be waiting beyond this window, even while the network pool is full.
-        if len(rows) == CACHE_BATCH_SIZE:
+            if extra:
+                _mark_superfluous_tasks(conn, search_id, extra)
+                cached.update(extra)
+        if len(rows) >= CACHE_BATCH_SIZE:
             wake_worker()
-    uncached = [(index, task) for index, task, key in candidates if key not in cached]
+    uncached = [(row[0], row[1:]) for row in rows if row[0] not in cached]
     if not uncached:
         return deque()
     immediate = [(index, task) for index, task in uncached if index not in wait_for_outbound]
@@ -3079,30 +3139,727 @@ def _next_tasks(conn: sqlite3.Connection, search_id: str, busy: list[int]) -> de
     return deque(uncached)
 
 
+@dataclass(frozen=True)
+class _BatchJob:
+    indices: tuple[int, ...]
+    tasks: tuple[tuple[str, str, str, str], ...]
+    origins: tuple[str, ...]
+    destinations: tuple[str, ...]
+    return_origins: tuple[str, ...]
+    return_destinations: tuple[str, ...]
+    dep_date: str
+    ret_date: str
+    sweep_only: bool = False
+
+
+def _partition_route_batches(pair_items, *, max_origins: int, max_destinations: int) -> list[tuple[tuple[str, ...], tuple[str, ...], list]]:
+    """Cover `(origin, destination, payload)` items with disjoint `(O_batch, D_batch)` rectangles."""
+    items = [(o, d, payload) for o, d, payload in pair_items if o != d]
+    if not items:
+        return []
+    if (max_origins <= 1 and max_destinations <= 1) or len(items) == 1:
+        return [((o,), (d,), [(o, d, payload)]) for o, d, payload in items]
+
+    remaining = OrderedDict()
+    for o, d, payload in items:
+        remaining[(o, d)] = payload
+
+    batches = []
+    while remaining:
+        (o0, d0) = next(iter(remaining))
+        o_list = [o0]
+        d_list = [d0]
+        o_set = {o0}
+        d_set = {d0}
+
+        if max_destinations > 1:
+            d_counts: dict[str, int] = defaultdict(int)
+            for o, d in remaining:
+                if d != o0 and d not in d_set:
+                    d_counts[d] += 2 if o == o0 else 1
+            for d, _ in sorted(d_counts.items(), key=lambda kv: -kv[1]):
+                if len(d_list) >= max_destinations:
+                    break
+                if (o0, d) in remaining:
+                    d_list.append(d)
+                    d_set.add(d)
+            if len(d_list) < max_destinations:
+                for d, _ in sorted(d_counts.items(), key=lambda kv: -kv[1]):
+                    if len(d_list) >= max_destinations:
+                        break
+                    if d not in d_set and d not in o_set:
+                        d_list.append(d)
+                        d_set.add(d)
+
+        if max_origins > 1:
+            o_counts: dict[str, int] = defaultdict(int)
+            for o, d in remaining:
+                if o not in o_set and o not in d_set and d in d_set:
+                    o_counts[o] += 1
+            for o, _ in sorted(o_counts.items(), key=lambda kv: -kv[1]):
+                if len(o_list) >= max_origins:
+                    break
+                o_list.append(o)
+                o_set.add(o)
+
+        if max_destinations > len(d_list):
+            extra_d: dict[str, int] = defaultdict(int)
+            for o, d in remaining:
+                if o in o_set and d not in d_set and d not in o_set:
+                    extra_d[d] += 1
+            for d, _ in sorted(extra_d.items(), key=lambda kv: -kv[1]):
+                if len(d_list) >= max_destinations:
+                    break
+                d_list.append(d)
+                d_set.add(d)
+
+        covered = []
+        for o in o_list:
+            for d in d_list:
+                if (o, d) in remaining:
+                    covered.append((o, d, remaining.pop((o, d))))
+        orig_used = tuple(dict.fromkeys(o for o, _, _ in covered))
+        dest_used = tuple(dict.fromkeys(d for _, d, _ in covered))
+        batches.append((orig_used, dest_used, covered))
+    return batches
+
+
+def _single_batch_job(idx: int, task: tuple[str, str, str, str]) -> _BatchJob:
+    o, d, day, ret = task
+    return _BatchJob(
+        indices=(idx,),
+        tasks=(task,),
+        origins=(o,),
+        destinations=(d,),
+        return_origins=(d,) if ret else (),
+        return_destinations=(o,) if ret else (),
+        dep_date=day,
+        ret_date=ret,
+        sweep_only=False,
+    )
+
+
+def _build_return_scope(
+    o_batch: tuple[str, ...],
+    d_batch: tuple[str, ...],
+    parameters: dict,
+    max_airports: int,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    alt = bool(parameters.get('alternate', False))
+    oj = bool(parameters.get('openjaw', False))
+    ret_origs = list(d_batch)
+    ret_dests = list(o_batch)
+    ret_orig_set = set(ret_origs)
+    ret_dest_set = set(ret_dests)
+    if oj:
+        for code in parameters.get('destinations') or ():
+            if len(ret_origs) >= max_airports:
+                break
+            if code not in ret_orig_set and code not in ret_dest_set:
+                ret_origs.append(code)
+                ret_orig_set.add(code)
+    if alt:
+        for code in parameters.get('origins') or ():
+            if len(ret_dests) >= max_airports:
+                break
+            if code not in ret_dest_set and code not in ret_orig_set:
+                ret_dests.append(code)
+                ret_dest_set.add(code)
+    return tuple(ret_origs), tuple(ret_dests)
+
+
+def _next_batches(
+    conn: sqlite3.Connection,
+    search_id: str,
+    busy: list[int],
+    unbatched: set[int],
+) -> deque[_BatchJob]:
+    """Group pending tasks by date into multi-airport Google Flights batches (up to 7x7)."""
+    meta_row = conn.execute(
+        'SELECT status, parameters_json, started_at FROM searches WHERE id = ?',
+        (search_id,),
+    ).fetchone()
+    if not meta_row or meta_row[0] != 'running':
+        return deque()
+    parameters = json.loads(meta_row[1])
+    not_before = meta_row[2] if parameters.get('refresh_prices') else 0.0
+
+    superfluous_indices, wait_for_outbound, busy_outbound_exists = _analyze_split_dependencies(
+        conn, search_id, parameters, busy
+    )
+    if superfluous_indices:
+        _mark_superfluous_tasks(conn, search_id, superfluous_indices)
+        status_after = conn.execute('SELECT status FROM searches WHERE id = ?', (search_id,)).fetchone()
+        if not status_after or status_after[0] != 'running':
+            return deque()
+
+    max_airports = max(1, int(MAX_BATCH_AIRPORTS))
+    if max_airports <= 1 or query is not _DEFAULT_QUERY or fetch_query is not _DEFAULT_FETCH_QUERY:
+        return deque(_single_batch_job(idx, tuple(t)) for idx, t in _next_tasks(conn, search_id, busy))
+
+    origins = parameters.get('origins') or []
+    destinations = parameters.get('destinations') or []
+    alt = bool(parameters.get('alternate', False))
+    oj = bool(parameters.get('openjaw', False))
+    strict_rt = bool(parameters.get('roundtrip', True)) and not alt and not oj
+    multi_pair = (len(origins) * len(destinations) - len(set(origins) & set(destinations))) > 1
+
+    busy_set = set(busy)
+    exclude = ''
+    if busy:
+        exclude = 'AND task_index NOT IN (' + ','.join('?' for _ in busy) + ')'
+
+    # Sample prioritized candidate rows; when strict A/R has multiple airport pairs,
+    # run one-way multi-airport batches before strict A/R so active pairs are known first.
+    ow_first = 1 if (strict_rt and multi_pair) else 0
+    candidate_rows = conn.execute(
+        f"""
+        SELECT task_index, origin, destination, dep_date, ret_date
+        FROM search_tasks
+        WHERE search_id = ? AND status = 'pending' {exclude}
+        ORDER BY CASE WHEN ? AND ret_date != '' THEN 1 ELSE 0 END ASC, task_index ASC
+        LIMIT ?
+        """,
+        (search_id, *busy, ow_first, CACHE_SCAN_SIZE),
+    ).fetchall()
+    if not candidate_rows:
+        return deque()
+
+    cached_head, consumed_empty = _consume_cache(conn, search_id, candidate_rows, not_before, parameters=parameters)
+    if cached_head:
+        if consumed_empty:
+            extra, wait_for_outbound, busy_outbound_exists = _analyze_split_dependencies(
+                conn, search_id, parameters, busy
+            )
+            if extra:
+                _mark_superfluous_tasks(conn, search_id, extra)
+                cached_head.update(extra)
+        if len(candidate_rows) >= CACHE_SCAN_SIZE and len(cached_head) == len(candidate_rows):
+            wake_worker()
+            return deque()
+        candidate_rows = [r for r in candidate_rows if r[0] not in cached_head]
+        if not candidate_rows:
+            wake_worker()
+            return deque()
+
+    # If strict Phase-2 round-trips are at the front, order candidate dates by cheapest viable legs.
+    if any(r[4] for r in candidate_rows) and not any(r[4] == '' for r in candidate_rows):
+        t_exclude = 'AND t.task_index NOT IN (' + ','.join('?' for _ in busy) + ')' if busy else ''
+        candidate_rows = conn.execute(
+            f"""
+            WITH leg_min AS (
+                SELECT origin, destination, dep_date, MIN(price) AS min_price
+                FROM search_offers
+                WHERE search_id = ? AND kind = 'oneway'
+                GROUP BY origin, destination, dep_date
+            )
+            SELECT t.task_index, t.origin, t.destination, t.dep_date, t.ret_date
+            FROM search_tasks t
+            LEFT JOIN leg_min out_leg
+              ON out_leg.origin = t.origin AND out_leg.destination = t.destination AND out_leg.dep_date = t.dep_date
+            LEFT JOIN leg_min ret_leg
+              ON ret_leg.origin = t.destination AND ret_leg.destination = t.origin AND ret_leg.dep_date = t.ret_date
+            WHERE t.search_id = ? AND t.status = 'pending' {t_exclude}
+            ORDER BY
+              CASE
+                WHEN t.ret_date = '' THEN 0
+                WHEN out_leg.min_price IS NOT NULL AND ret_leg.min_price IS NOT NULL THEN 1
+                WHEN out_leg.min_price IS NOT NULL OR ret_leg.min_price IS NOT NULL THEN 2
+                ELSE 3
+              END ASC,
+              CASE
+                WHEN t.ret_date = '' THEN t.task_index
+                ELSE COALESCE(out_leg.min_price, 0) + COALESCE(ret_leg.min_price, 0)
+              END ASC,
+              t.task_index ASC
+            LIMIT ?
+            """,
+            (search_id, search_id, *busy, CACHE_SCAN_SIZE),
+        ).fetchall()
+
+    ready_rows = [r for r in candidate_rows if r[0] not in wait_for_outbound]
+    if not ready_rows:
+        if busy_outbound_exists:
+            return deque()
+        ready_rows = candidate_rows
+
+    # Collect up to WORKERS distinct `(dep_date, ret_date)` slices to fill parallel worker slots.
+    target_dates: list[tuple[str, str]] = []
+    seen_dates: set[tuple[str, str]] = set()
+    pending_ow_dates: set[str] | None = None
+    if strict_rt and multi_pair:
+        pending_ow_dates = {
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT dep_date FROM search_tasks WHERE search_id = ? AND ret_date = '' AND status = 'pending'",
+                (search_id,),
+            ).fetchall()
+        }
+
+    for _, _, _, dep_d, ret_d in ready_rows:
+        if (dep_d, ret_d) in seen_dates:
+            continue
+        if ret_d and pending_ow_dates:
+            # Wait for in-flight one-ways on those specific dates before sweeping strict A/R.
+            if dep_d in pending_ow_dates or ret_d in pending_ow_dates:
+                continue
+        seen_dates.add((dep_d, ret_d))
+        target_dates.append((dep_d, ret_d))
+        if len(target_dates) >= max(WORKERS, 4):
+            break
+
+    if not target_dates:
+        return deque()
+
+    leg_prices: dict[tuple[str, str, str], float] | None = None
+    out_batches: deque[_BatchJob] = deque()
+
+    for dep_d, ret_d in target_dates:
+        date_rows = conn.execute(
+            f"""
+            SELECT task_index, origin, destination, dep_date, ret_date
+            FROM search_tasks
+            WHERE search_id = ? AND status = 'pending' AND dep_date = ? AND ret_date = ? {exclude}
+            ORDER BY task_index ASC
+            """,
+            (search_id, dep_d, ret_d, *busy),
+        ).fetchall()
+        if not date_rows:
+            continue
+        cached_date, _ = _consume_cache(conn, search_id, date_rows, not_before, parameters=parameters)
+        uncached_rows = [r for r in date_rows if r[0] not in cached_date and r[0] not in busy_set]
+        if not ret_d:
+            elig = [r for r in uncached_rows if r[0] not in wait_for_outbound]
+            if not elig:
+                if busy_outbound_exists:
+                    continue
+                elig = uncached_rows
+            uncached_rows = elig
+        if not uncached_rows:
+            continue
+
+        direct_singles = [r for r in uncached_rows if r[0] in unbatched]
+        batchable = [r for r in uncached_rows if r[0] not in unbatched]
+        for r in direct_singles:
+            out_batches.append(_single_batch_job(r[0], (r[1], r[2], r[3], r[4])))
+
+        if not batchable:
+            continue
+
+        if not ret_d:
+            # One-way batching: partition by direction/origin/destination up to 7x7.
+            # Keep outbound (origin in origins, dest in destinations) separate from return direction when dates overlap.
+            orig_set = set(origins)
+            dest_set = set(destinations)
+            forward = [r for r in batchable if r[1] in orig_set and r[2] in dest_set]
+            forward_ids = {r[0] for r in forward}
+            reverse = [r for r in batchable if r[0] not in forward_ids]
+            for group_rows in (forward, reverse):
+                if not group_rows:
+                    continue
+                for o_b, d_b, covered in _partition_route_batches(
+                    ((r[1], r[2], r) for r in group_rows),
+                    max_origins=max_airports,
+                    max_destinations=max_airports,
+                ):
+                    out_batches.append(
+                        _BatchJob(
+                            indices=tuple(item[2][0] for item in covered),
+                            tasks=tuple((item[2][1], item[2][2], item[2][3], item[2][4]) for item in covered),
+                            origins=o_b,
+                            destinations=d_b,
+                            return_origins=(),
+                            return_destinations=(),
+                            dep_date=dep_d,
+                            ret_date='',
+                            sweep_only=False,
+                        )
+                    )
+        elif alt or oj:
+            # Flexible round-trip batching respecting `alternate` and `openjaw`.
+            for o_b, d_b, covered in _partition_route_batches(
+                ((r[1], r[2], r) for r in batchable),
+                max_origins=max_airports if alt else 1,
+                max_destinations=max_airports if oj else 1,
+            ):
+                ret_o, ret_dest = _build_return_scope(o_b, d_b, parameters, max_airports)
+                out_batches.append(
+                    _BatchJob(
+                        indices=tuple(item[2][0] for item in covered),
+                        tasks=tuple((item[2][1], item[2][2], item[2][3], item[2][4]) for item in covered),
+                        origins=o_b,
+                        destinations=d_b,
+                        return_origins=ret_o,
+                        return_destinations=ret_dest,
+                        dep_date=dep_d,
+                        ret_date=ret_d,
+                        sweep_only=False,
+                    )
+                )
+        else:
+            # Strict A/R (`alternate=False, openjaw=False`):
+            # Query active pairs (with priced one-ways in both directions) directly as 1x1 cheapest-first,
+            # and sweep remaining pairs together in 1 MultiRT check so dead routes take 1 request instead of N.
+            if leg_prices is None:
+                leg_prices = {
+                    (r[0], r[1], r[2]): float(r[3])
+                    for r in conn.execute(
+                        """
+                        SELECT origin, destination, dep_date, MIN(price)
+                        FROM search_offers
+                        WHERE search_id = ? AND kind = 'oneway'
+                        GROUP BY origin, destination, dep_date
+                        """,
+                        (search_id,),
+                    ).fetchall()
+                }
+            active_rt = []
+            inactive_rt = []
+            for r in batchable:
+                p_out = leg_prices.get((r[1], r[2], dep_d))
+                p_ret = leg_prices.get((r[2], r[1], ret_d))
+                if p_out is not None and p_ret is not None:
+                    active_rt.append((p_out + p_ret, r))
+                else:
+                    inactive_rt.append(r)
+            active_rt.sort(key=lambda item: (item[0], item[1][0]))
+            for _, r in active_rt:
+                out_batches.append(_single_batch_job(r[0], (r[1], r[2], r[3], r[4])))
+            if len(inactive_rt) == 1:
+                r = inactive_rt[0]
+                out_batches.append(_single_batch_job(r[0], (r[1], r[2], r[3], r[4])))
+            elif len(inactive_rt) >= 2:
+                for o_b, d_b, covered in _partition_route_batches(
+                    ((r[1], r[2], r) for r in inactive_rt),
+                    max_origins=max_airports,
+                    max_destinations=max_airports,
+                ):
+                    if len(covered) == 1:
+                        r = covered[0][2]
+                        out_batches.append(_single_batch_job(r[0], (r[1], r[2], r[3], r[4])))
+                    else:
+                        out_batches.append(
+                            _BatchJob(
+                                indices=tuple(item[2][0] for item in covered),
+                                tasks=tuple((item[2][1], item[2][2], item[2][3], item[2][4]) for item in covered),
+                                origins=o_b,
+                                destinations=d_b,
+                                return_origins=d_b,
+                                return_destinations=o_b,
+                                dep_date=dep_d,
+                                ret_date=ret_d,
+                                sweep_only=True,
+                            )
+                        )
+
+        if len(out_batches) >= WORKERS * 2:
+            break
+
+    return out_batches
+
+
+def run_batch(
+    search_id: str,
+    batch: _BatchJob,
+    stop: threading.Event | None,
+    unbatched: dict[str, set[int]],
+    unbatched_lock: threading.Lock,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> None:
+    if (
+        len(batch.indices) == 1
+        and not batch.sweep_only
+        and len(batch.origins) == 1
+        and len(batch.destinations) == 1
+        and len(batch.return_origins) <= 1
+        and len(batch.return_destinations) <= 1
+    ):
+        run_task(search_id, batch.indices[0], batch.tasks[0], stop, conn=conn)
+        return
+
+    _mark_in_flight_many(search_id, batch.indices)
+    http_attempts = 0
+
+    def _on_http_attempt() -> None:
+        nonlocal http_attempts
+        http_attempts += 1
+
+    try:
+        with (db() if conn is None else nullcontext(conn)) as conn:
+            meta_row = conn.execute(
+                'SELECT status, started_at, parameters_json FROM searches WHERE id = ?',
+                (search_id,),
+            ).fetchone()
+            if not meta_row or meta_row[0] != 'running':
+                return
+            started_at = meta_row[1]
+            parameters = json.loads(meta_row[2])
+            not_before = started_at if parameters.get('refresh_prices') else 0.0
+
+            placeholders = ','.join('?' for _ in batch.indices)
+            pending_set = {
+                r[0]
+                for r in conn.execute(
+                    f"SELECT task_index FROM search_tasks WHERE search_id = ? AND status = 'pending' AND task_index IN ({placeholders})",
+                    (search_id, *batch.indices),
+                ).fetchall()
+            }
+            if not pending_set:
+                return
+
+            def should_continue():
+                return (
+                    (stop is None or not stop.is_set())
+                    and not _callback_wait(search_id)
+                    and _search_is_running(search_id, conn=conn)
+                )
+
+            batch_key = json.dumps([
+                'batch-v1',
+                batch.origins,
+                batch.destinations,
+                batch.return_origins,
+                batch.return_destinations,
+                batch.dep_date,
+                batch.ret_date,
+            ])
+            with _coalesce_lock(batch_key):
+                if not should_continue():
+                    raise TaskAborted()
+                active_rows = [
+                    (idx, *task)
+                    for idx, task in zip(batch.indices, batch.tasks)
+                    if idx in pending_set
+                ]
+                cached_now, _ = _consume_cache(conn, search_id, active_rows, not_before, parameters=parameters)
+                active_items = [
+                    (idx, task)
+                    for idx, task in zip(batch.indices, batch.tasks)
+                    if idx in pending_set and idx not in cached_now
+                ]
+                if not active_items:
+                    return
+
+                legs = [(batch.dep_date, batch.origins, batch.destinations)]
+                if batch.ret_date:
+                    legs.append((batch.ret_date, batch.return_origins, batch.return_destinations))
+                q = create_multi_query(
+                    legs,
+                    currency='EUR',
+                    language='en',
+                    roundtrip=bool(batch.ret_date),
+                    hide_separate_and_self_transfer=True,
+                )
+                result = _request_flights_result(
+                    q.params(),
+                    should_continue,
+                    expected=(batch.origins, batch.destinations, batch.dep_date, batch.ret_date),
+                    on_http_attempt=_on_http_attempt,
+                )
+                if result.outcome == OUTCOME_PARTIAL_READABLE:
+                    raise PartialSourceResponseError(
+                        result.diagnostic.message, diagnostic=result.diagnostic, result=result
+                    )
+
+                stamp = dt.datetime.now(dt.timezone.utc).isoformat()
+                orig_allowed = set(batch.origins)
+                dest_allowed = set(batch.destinations)
+                offers_by_pair: dict[tuple[str, str], list[dict]] = defaultdict(list)
+                url_by_pair: dict[tuple[str, str], str] = {}
+
+                for f in result.flights:
+                    if not valid_price(f.price) or not f.flights:
+                        continue
+                    segments = [asdict(s) for s in f.flights]
+                    fo = segments[0]['from_airport']['code']
+                    fd = segments[-1]['to_airport']['code']
+                    if fo not in orig_allowed or fd not in dest_allowed or fo == fd:
+                        continue
+                    departure = dt.date(*segments[0]['departure']['date']).isoformat()
+                    if departure != batch.dep_date:
+                        continue
+                    pair = (fo, fd)
+                    url = url_by_pair.get(pair)
+                    if url is None:
+                        if not batch.ret_date:
+                            url = create_multi_query([(batch.dep_date, (fo,), (fd,))], roundtrip=False).url()
+                        else:
+                            url = create_multi_query(
+                                [(batch.dep_date, (fo,), (fd,)), (batch.ret_date, batch.return_origins, batch.return_destinations)],
+                                roundtrip=True,
+                            ).url()
+                        url_by_pair[pair] = url
+                    offers_by_pair[pair].append(
+                        {
+                            'price': f.price,
+                            'airlines': f.airlines,
+                            'segments': segments,
+                            'origin': fo,
+                            'destination': fd,
+                            'date': batch.dep_date,
+                            'return_date': batch.ret_date,
+                            'url': url,
+                            'found_at': stamp,
+                            'stops': len(segments) - 1,
+                            'kind': 'roundtrip' if batch.ret_date else 'oneway',
+                        }
+                    )
+
+                if result.outcome == OUTCOME_VERIFIED_OFFERS and not offers_by_pair:
+                    diag = SourceDiagnostic(
+                        outcome=OUTCOME_UNKNOWN_SCHEMA,
+                        code='flight_route_or_date_mismatch',
+                        attempt=result.diagnostic.attempt,
+                        key=result.diagnostic.key,
+                        fields=('segments',),
+                        message='Voli restituiti da Google non coerenti con rotta o data richiesta.',
+                    )
+                    raise UnknownSchemaError(diag.message, diagnostic=diag)
+
+                unpriced_set = set(result.unpriced_routes)
+                total_rows = len(result.flights) + result.unpriced_count
+                complete_empty_safe = (
+                    result.outcome == OUTCOME_CONFIRMED_EMPTY or total_rows < BATCH_COMPLETE_CEILING
+                )
+
+                fallback_indices: list[int] = []
+                with write_lock, _tx(conn):
+                    now_wall = time.time()
+                    attempts_logged = False
+                    for idx, task in active_items:
+                        o, d, day, ret = task
+                        pair_offers = offers_by_pair.get((o, d), [])
+                        if batch.sweep_only:
+                            if not pair_offers and (o, d) not in unpriced_set and complete_empty_safe:
+                                c_key = cache_key(task)
+                                conn.execute('INSERT OR REPLACE INTO cache VALUES (?, ?, ?)', (c_key, now_wall, '[]'))
+                                conn.execute(
+                                    'INSERT OR REPLACE INTO cache_meta VALUES (?, ?, ?)',
+                                    (c_key, now_wall, OUTCOME_CONFIRMED_EMPTY),
+                                )
+                                _store_task_result(
+                                    conn,
+                                    search_id,
+                                    idx,
+                                    [],
+                                    False,
+                                    now_wall,
+                                    outcome=OUTCOME_CONFIRMED_EMPTY,
+                                    http_attempts=http_attempts if not attempts_logged else 0,
+                                )
+                                attempts_logged = True
+                            else:
+                                fallback_indices.append(idx)
+                        else:
+                            if pair_offers:
+                                pair_outcome = OUTCOME_VERIFIED_OFFERS
+                            elif (o, d) in unpriced_set:
+                                pair_outcome = OUTCOME_UNPRICED_FLIGHTS
+                            elif complete_empty_safe:
+                                pair_outcome = OUTCOME_CONFIRMED_EMPTY
+                            else:
+                                pair_outcome = 'batch_empty'
+
+                            if pair_outcome in (OUTCOME_VERIFIED_OFFERS, OUTCOME_CONFIRMED_EMPTY, OUTCOME_UNPRICED_FLIGHTS):
+                                t_key = _task_cache_key(task, parameters)
+                                serialized = json.dumps(pair_offers)
+                                conn.execute('INSERT OR REPLACE INTO cache VALUES (?, ?, ?)', (t_key, now_wall, serialized))
+                                conn.execute('INSERT OR REPLACE INTO cache_meta VALUES (?, ?, ?)', (t_key, now_wall, pair_outcome))
+                                strict_key = cache_key(task)
+                                if ret and t_key != strict_key and pair_outcome == OUTCOME_CONFIRMED_EMPTY:
+                                    conn.execute('INSERT OR REPLACE INTO cache VALUES (?, ?, ?)', (strict_key, now_wall, '[]'))
+                                    conn.execute(
+                                        'INSERT OR REPLACE INTO cache_meta VALUES (?, ?, ?)',
+                                        (strict_key, now_wall, OUTCOME_CONFIRMED_EMPTY),
+                                    )
+                            _store_task_result(
+                                conn,
+                                search_id,
+                                idx,
+                                pair_offers,
+                                False,
+                                now_wall,
+                                outcome=pair_outcome,
+                                http_attempts=http_attempts if not attempts_logged else 0,
+                            )
+                            attempts_logged = True
+
+                    if not attempts_logged and http_attempts > 0:
+                        conn.execute(
+                            'UPDATE searches SET http_requests = http_requests + ?, revision = revision + 1 WHERE id = ?',
+                            (int(http_attempts), search_id),
+                        )
+
+                if fallback_indices:
+                    with unbatched_lock:
+                        unbatched.setdefault(search_id, set()).update(fallback_indices)
+    except TaskAborted:
+        _increment_task_attempts(search_id, batch.indices[0], http_attempts)
+        return
+    except (PartialSourceResponseError, CallbackStatusError, UnknownSchemaError) as exc:
+        if isinstance(exc, MissingDatasetError):
+            _increment_task_attempts(search_id, batch.indices[0], http_attempts)
+            _record_task_error(search_id, str(exc), diagnostic=exc.diagnostic)
+            return
+        # Fall back to single-pair verification so an isolated problematic airport never masks sibling routes.
+        _increment_task_attempts(search_id, batch.indices[0], http_attempts)
+        with unbatched_lock:
+            unbatched.setdefault(search_id, set()).update(batch.indices)
+        return
+    except SourceRestrictionError as exc:
+        _increment_task_attempts(search_id, batch.indices[0], http_attempts)
+        _record_task_error(search_id, str(exc), diagnostic=exc.diagnostic, global_block=True)
+    except SourceResponseError as exc:
+        _increment_task_attempts(search_id, batch.indices[0], http_attempts)
+        _record_task_error(search_id, str(exc), diagnostic=exc.diagnostic)
+    except Exception as exc:
+        _increment_task_attempts(search_id, batch.indices[0], http_attempts)
+        _record_task_error(search_id, str(exc))
+    finally:
+        _clear_in_flight_many(search_id, batch.indices)
+        wake_worker()
+
+
 def worker(stop: threading.Event) -> None:
-    pending: dict[tuple[str, int], tuple[Future[None], sqlite3.Connection]] = {}
+    pending: dict[tuple[str, tuple[int, ...]], tuple[Future[None], sqlite3.Connection]] = {}
+    running_keys = {}
     available_connections: list[sqlite3.Connection] = []
     rt_buffers: dict[str, deque] = {}
+    unbatched_tasks: dict[str, set[int]] = {}
+    unbatched_lock = threading.Lock()
+    cache_scans: dict[str, tuple[float, int | None]] = {}
     rr_last_id: str | None = None
     should_check = True
 
     # Each task borrows an exclusive connection until its future ends. Close these
     # connections after all executor threads have stopped, including on shutdown.
     with db() as conn, ExitStack() as task_connections, ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        with write_lock, _tx(conn):
+            conn.execute(
+                'CREATE INDEX IF NOT EXISTS idx_search_tasks_dates ON search_tasks(search_id, status, dep_date, ret_date, task_index)'
+            )
+        _worker_failed.clear()
         while not stop.is_set():
+            if should_check or worker_wake.is_set():
+                worker_wake.clear()
+                should_check = True
             finished = [key for key, (future, _) in pending.items() if future.done()]
             if finished:
                 for key in finished:
-                    _, task_conn = pending.pop(key)
+                    future, task_conn = pending.pop(key)
+                    running_keys.pop(key, None)
+                    if future.exception() is not None:
+                        logger.error('Worker task failed', exc_info=future.exception())
+                        _record_task_error(key[0], 'Verifica interrotta. I progressi sono salvati, scegli Riprendi.')
                     available_connections.append(task_conn)
                 should_check = True
 
             pause_wait_hint = 0.0
             if should_check:
-                worker_wake.clear()
                 should_check = False
                 active_rows = conn.execute(
-                    "SELECT id, resumed_after_pause FROM searches WHERE status = 'running' ORDER BY seq ASC"
+                    "SELECT id, resumed_after_pause, total_tasks FROM searches WHERE status = 'running' ORDER BY seq ASC"
                 ).fetchall()
                 active_set = {r[0] for r in active_rows}
                 # Clean up finished searches without taking the database writer
@@ -3112,9 +3869,17 @@ def worker(stop: threading.Event) -> None:
                     with write_lock:
                         for sid in stale_recoveries:
                             _callback_recovery.pop(sid, None)
+                for stale_sid in cache_scans.keys() - active_set:
+                    cache_scans.pop(stale_sid)
+                for stale_sid in _resume_anchors.keys() - active_set:
+                    _resume_anchors.pop(stale_sid, None)
                 for stale_sid in list(rt_buffers):
                     if stale_sid not in active_set:
                         rt_buffers.pop(stale_sid, None)
+                with unbatched_lock:
+                    for stale_sid in list(unbatched_tasks):
+                        if stale_sid not in active_set:
+                            unbatched_tasks.pop(stale_sid, None)
 
                 if active_rows:
                     pause_info = _current_source_pause(conn)
@@ -3123,6 +3888,12 @@ def worker(stop: threading.Event) -> None:
                         rt_buffers.clear()
                     active_ids = [r[0] for r in active_rows]
                     resumed_map = {r[0]: float(r[1] or 0.0) for r in active_rows}
+                    totals = {r[0]: r[2] for r in active_rows}
+                    use_batches = (
+                        MAX_BATCH_AIRPORTS > 1
+                        and query is _DEFAULT_QUERY
+                        and fetch_query is _DEFAULT_FETCH_QUERY
+                    )
 
                     if rr_last_id in active_ids:
                         start_idx = (active_ids.index(rr_last_id) + 1) % len(active_ids)
@@ -3130,28 +3901,50 @@ def worker(stop: threading.Event) -> None:
                     else:
                         order = active_ids
 
-                    queues = deque()
+                    queues: deque[tuple[str, deque[_BatchJob]]] = deque()
                     for sid in order:
                         retry_wait = _callback_wait(sid)
                         if retry_wait > 0:
                             pause_wait_hint = min(pause_wait_hint or retry_wait, retry_wait)
                             continue
-                        busy = [idx for s, idx in pending if s == sid]
-                        buf = rt_buffers.get(sid)
-                        if buf and not pause_active:
-                            busy_set = set(busy)
-                            while buf and buf[0][0] in busy_set:
-                                buf.popleft()
-                            if buf:
-                                queues.append((sid, buf))
-                                continue
-                            rt_buffers.pop(sid, None)
+                        busy = [idx for (s, idxs) in pending if s == sid for idx in idxs]
+                        if totals[sid] > CACHE_BATCH_SIZE:
+                            token = max(resumed_map[sid], pause_info['updated_at'] if pause_active else 0.0)
+                            previous, after = cache_scans.get(sid, (-1, -1))
+                            if previous != token:
+                                after = -1
+                                rt_buffers.pop(sid, None)
+                            if after is not None:
+                                try:
+                                    after = _scan_cache(conn, sid, busy, after)
+                                except Exception as exc:
+                                    _record_task_error(sid, str(exc))
+                                    continue
+                                cache_scans[sid] = (token, after)
+                                if after is not None:
+                                    wake_worker()
+                                    continue
+                        if not use_batches:
+                            buf = rt_buffers.get(sid)
+                            if buf and not pause_active:
+                                busy_set = set(busy)
+                                while buf and buf[0].indices[0] in busy_set:
+                                    buf.popleft()
+                                if buf:
+                                    queues.append((sid, buf))
+                                    continue
+                                rt_buffers.pop(sid, None)
                         try:
-                            tasks = _next_tasks(conn, sid, busy)
+                            if use_batches:
+                                with unbatched_lock:
+                                    sid_unbatched = set(unbatched_tasks.get(sid, ()))
+                                batches = _next_batches(conn, sid, busy, sid_unbatched)
+                            else:
+                                batches = deque(_single_batch_job(idx, tuple(t)) for idx, t in _next_tasks(conn, sid, busy))
                         except Exception as exc:
                             _record_task_error(sid, str(exc))
                             continue
-                        if tasks:
+                        if batches:
                             if pause_active:
                                 if resumed_map[sid] < pause_info['updated_at'] and pause_info['code'] not in (None, 'incomplete_page'):
                                     _record_task_error(
@@ -3166,16 +3959,30 @@ def worker(stop: threading.Event) -> None:
                                         else min(pause_wait_hint, pause_info['remaining'])
                                     )
                             else:
-                                # Cache pure Phase-2 round-trip batches so we do not re-sort thousands of RT rows on every single task.
-                                if len(tasks) > 1 and all(t[3] != '' and idx >= 3 for idx, t in tasks):
-                                    rt_buffers[sid] = tasks
-                                queues.append((sid, tasks))
+                                if not use_batches and len(batches) > 1 and all(
+                                    b.ret_date != '' and b.indices[0] >= 3 for b in batches
+                                ):
+                                    rt_buffers[sid] = batches
+                                queues.append((sid, batches))
                         else:
                             _finalize_if_no_pending(conn, sid, len(busy))
 
                     while queues and len(pending) < WORKERS:
-                        sid, tasks = queues.popleft()
-                        t_idx, task = tasks.popleft()
+                        sid, batches = queues.popleft()
+                        batch = batches.popleft()
+                        sig = (
+                            batch.origins,
+                            batch.destinations,
+                            batch.return_origins,
+                            batch.return_destinations,
+                            batch.dep_date,
+                            batch.ret_date,
+                            batch.sweep_only,
+                        )
+                        if sig in running_keys.values():
+                            if batches:
+                                queues.append((sid, batches))
+                            continue
                         try:
                             task_conn = (
                                 available_connections.pop() if available_connections
@@ -3184,24 +3991,36 @@ def worker(stop: threading.Event) -> None:
                         except sqlite3.Error as exc:
                             _record_task_error(sid, str(exc))
                             continue
-                        _mark_in_flight(sid, t_idx)
+                        _mark_in_flight_many(sid, batch.indices)
                         try:
-                            future = pool.submit(run_task, sid, t_idx, task, stop, conn=task_conn)
-                            pending[(sid, t_idx)] = (future, task_conn)
+                            if (
+                                len(batch.indices) == 1
+                                and not batch.sweep_only
+                                and len(batch.origins) == 1
+                                and len(batch.destinations) == 1
+                                and len(batch.return_origins) <= 1
+                                and len(batch.return_destinations) <= 1
+                            ):
+                                future = pool.submit(run_task, sid, batch.indices[0], batch.tasks[0], stop, conn=task_conn)
+                            else:
+                                future = pool.submit(
+                                    run_batch, sid, batch, stop, unbatched_tasks, unbatched_lock, conn=task_conn
+                                )
+                            pending[(sid, batch.indices)] = (future, task_conn)
+                            running_keys[(sid, batch.indices)] = sig
+                            future.add_done_callback(lambda _: wake_worker())
                         except Exception:
-                            _clear_in_flight(sid, t_idx)
+                            _clear_in_flight_many(sid, batch.indices)
                             raise
                         rr_last_id = sid
-                        if tasks:
-                            queues.append((sid, tasks))
-                        else:
+                        if batches:
+                            queues.append((sid, batches))
+                        elif not use_batches:
                             rt_buffers.pop(sid, None)
 
             if stop.is_set():
                 break
-            timeout = 0.05 if pending else 0.1
-            if pause_wait_hint > 0 and not pending:
-                timeout = min(60.0, max(0.01, pause_wait_hint))
+            timeout = min(60.0, max(0.01, pause_wait_hint)) if pause_wait_hint > 0 else 1.0
             signaled = worker_wake.wait(timeout=timeout)
             if signaled or pause_wait_hint > 0:
                 should_check = True
@@ -3232,13 +4051,30 @@ def _cleanup_expired_cache() -> None:
             conn.execute('DELETE FROM cache_meta WHERE stamp < ?', (cutoff,))
 
 
+def _supervise_worker(stop: threading.Event) -> None:
+    """Reopen queue connections after unexpected failures, keeping pending work in SQLite."""
+    delay = 0.5
+    while not stop.is_set():
+        try:
+            worker(stop)
+        except Exception:
+            _worker_failed.set()
+            logger.exception('Search worker failed, reopening queue')
+            _notify_views()
+            if stop.wait(delay):
+                return
+            delay = min(delay * 2, 15)
+
+
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
+    global _reader_db
     mark_running_interrupted()
     restore_source_state(force=True)
     _cleanup_expired_cache()
+    _reader_db = DB
     stop = threading.Event()
-    thread = threading.Thread(target=worker, args=(stop,), daemon=True)
+    thread = threading.Thread(target=_supervise_worker, args=(stop,), daemon=True, name='search-worker')
     thread.start()
     try:
         yield
@@ -3246,14 +4082,26 @@ async def lifespan(app_instance: FastAPI):
         stop.set()
         wake_worker()
         _notify_rate_waiters()
-        thread.join(timeout=45)
+        await asyncio.to_thread(thread.join, 45)
+        with _reader_lock:
+            _reader_db = None
+            while _idle_readers:
+                _idle_readers.pop().close()
 
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=4096, compresslevel=4)
 
 
-def public(search_id: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE, direct: bool = False) -> dict:
+@app.exception_handler(sqlite3.OperationalError)
+async def _storage_unavailable(request, exc):
+    logger.error('Storage unavailable: %s', exc)
+    return JSONResponse({'detail': 'Archivio temporaneamente non disponibile. Riprova tra poco.'},
+                        status_code=503, headers={'Retry-After': '2'})
+
+
+def public(search_id: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE, direct: bool = False,
+           *, known_offers: int | None = None, expand_budget: bool = False) -> dict:
     if page < 1:
         raise ValueError('Pagina non valida')
     if limit < 1:
@@ -3262,33 +4110,27 @@ def public(search_id: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE, direct
     # A worker clears its in-flight marker only after committing its result.
     # Sample it first so a zero count cannot hide results newer than this view.
     in_flight = in_flight_count(search_id)
-    with db() as conn:
+    with read_db() as conn:
         conn.execute('BEGIN')
         meta = _read_meta(conn, search_id)
-        counts = _task_counts(conn, search_id)
+        superfluous_tasks, deferred_tasks, unpriced_tasks = _progress_counts(conn, meta)
         pause_info = _current_source_pause(conn)
-        snapshot = result_snapshot(conn, meta, direct)
+        snapshot = result_snapshot(conn, meta, direct, expand_budget=expand_budget)
         total_results = snapshot.total_results
-        max_price = meta['parameters'].get('max_price')
-        if max_price is not None:
-            total_results = bisect_right(snapshot.entries, max_price, key=lambda entry: entry[0])
-        start_idx = (page - 1) * limit
-        page_results = materialize_page(conn, snapshot.entries[start_idx : min(start_idx + limit, total_results)])
+        page_results = None if known_offers == meta['offers_revision'] else materialize_page(
+            conn, snapshot.page((page - 1) * limit, limit)
+        )
         previous_best = None
         previous_id = meta['parameters'].get('previous_search_id')
         if previous_id and meta['status'] == 'complete':
             previous = _read_meta(conn, previous_id)
-            previous_best = result_snapshot(conn, previous, direct).best_price
-            if max_price is not None and previous_best is not None and previous_best > max_price:
-                previous_best = None
+            previous_best = result_snapshot(conn, previous, direct, expand_budget=expand_budget).best_price
 
     total_tasks = meta['total_tasks']
     done = meta['done']
     cached = meta['cached']
-    verified_tasks = counts['done']
-    superfluous_tasks = counts['superfluous']
-    deferred_tasks = counts['deferred']
-    pending_tasks = counts['pending']
+    verified_tasks = done - superfluous_tasks
+    pending_tasks = total_tasks - done - deferred_tasks
     http_requests = int(meta.get('http_requests') or 0)
 
     now_wall = time.time()
@@ -3300,7 +4142,7 @@ def public(search_id: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE, direct
         anchor_time, anchor_net_done = anchor
         seg_elapsed = max(0.0, now_wall - anchor_time)
         seg_net_done = max(0, network_done - anchor_net_done)
-        eta = round(remaining * seg_elapsed / seg_net_done) if seg_net_done else _estimate_pacing_seconds(remaining)
+        eta = round(remaining * seg_elapsed / seg_net_done) if seg_net_done else _estimate_remaining_pacing(meta, remaining)
     else:
         eta = round(remaining * elapsed / network_done) if network_done else None
     uncertain = snapshot.uncertain_excluded
@@ -3311,7 +4153,7 @@ def public(search_id: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE, direct
     )
 
     wait_seconds = (
-        max(0, round(pause_info['remaining']))
+        math.ceil(pause_info['remaining'])
         if meta['status'] != 'complete' and pause_info['remaining'] > 0
         else 0
     )
@@ -3331,19 +4173,23 @@ def public(search_id: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE, direct
         'block_reason': block_reason,
         'error_detail': meta.get('error_detail'),
         'revision': meta['revision'],
+        'offers_revision': meta['offers_revision'],
         'in_flight': in_flight,
         'total_tasks': total_tasks,
         'verified_tasks': verified_tasks,
+        'unpriced_tasks': unpriced_tasks,
         'superfluous_tasks': superfluous_tasks,
         'deferred_tasks': deferred_tasks,
         'pending_tasks': pending_tasks,
         'http_requests': http_requests,
+        'worker_recovering': _worker_failed.is_set(),
         'callback_wait_seconds': round(_callback_wait(search_id), 2) if meta['status'] == 'running' else 0,
         'partial_results': partial_results,
         'results': page_results,
         'total_results': total_results,
         'page': page,
         'page_size': limit,
+        'expand_budget': expand_budget,
         'best_price': snapshot.best_price if total_results else None,
         'previous_best_price': previous_best,
         'elapsed_seconds': round(elapsed),
@@ -3366,6 +4212,8 @@ def public(search_id: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE, direct
 @app.get('/api/health')
 def health():
     pause_info = _current_source_pause()
+    if _worker_failed.is_set():
+        return JSONResponse({'ok': False, 'worker_recovering': True}, status_code=503)
     return {
         'ok': True,
         'source': 'Google Flights · fast-flights 3.1.0',
@@ -3377,30 +4225,132 @@ def health():
 
 @app.get('/api/searches')
 def history():
-    with db() as conn:
+    with read_db() as conn:
         rows = conn.execute(
             'SELECT id, status, parameters_json, started_at FROM searches ORDER BY seq DESC LIMIT 20'
         ).fetchall()
     return [{'id': r[0], 'status': r[1], 'parameters': json.loads(r[2]), 'started_at': r[3]} for r in rows]
 
 
+def _estimate_network_requests(
+    normalized: dict,
+    num_days: int,
+    single_count: int,
+    quote_count: int,
+    cached: int = 0,
+    fast_cached: int = 0,
+) -> tuple[int, int]:
+    """Estimate batched HTTP calls in O(|origins| * |destinations|) without allocating task lists."""
+    total_net = max(0, single_count + quote_count - cached)
+    fast_net = max(0, single_count - fast_cached)
+    max_airports = max(1, int(MAX_BATCH_AIRPORTS))
+    if max_airports <= 1:
+        return total_net, fast_net
+
+    origins = normalized.get('origins') or []
+    destinations = normalized.get('destinations') or []
+    pairs = [(o, d, None) for o in origins for d in destinations if o != d]
+    if not pairs:
+        return total_net, fast_net
+
+    out_b = len(_partition_route_batches(pairs, max_origins=max_airports, max_destinations=max_airports))
+    if not normalized.get('roundtrip', True):
+        fast_raw = min(single_count, out_b * num_days)
+        fast_req = min(fast_net, max(1 if fast_net else 0, round(fast_raw * fast_net / single_count))) if single_count else 0
+        return fast_req, fast_req
+
+    low = int(normalized.get('min') or 1)
+    high = int(normalized.get('max') or low)
+    ret_pairs = [(d, o, None) for o, d, _ in pairs]
+    ret_b = len(_partition_route_batches(ret_pairs, max_origins=max_airports, max_destinations=max_airports))
+    fast_raw = min(single_count, out_b * num_days + ret_b * (num_days + high - low))
+    fast_req = min(fast_net, max(1 if fast_net else 0, round(fast_raw * fast_net / single_count))) if single_count else 0
+    if not quote_count:
+        return fast_req, fast_req
+
+    alt = bool(normalized.get('alternate', False))
+    oj = bool(normalized.get('openjaw', False))
+    rt_dates = num_days * (high - low + 1)
+    if alt or oj:
+        rt_b = len(
+            _partition_route_batches(
+                pairs,
+                max_origins=max_airports if alt else 1,
+                max_destinations=max_airports if oj else 1,
+            )
+        )
+        rt_raw = min(quote_count, rt_b * rt_dates)
+    else:
+        est_per_date = min(len(pairs), out_b + min(len(origins), len(destinations)))
+        rt_raw = min(quote_count, est_per_date * rt_dates)
+    quote_net = max(0, total_net - fast_net)
+    rt_req = min(quote_net, max(1 if quote_net else 0, round(rt_raw * quote_net / quote_count))) if quote_count else 0
+    return fast_req + rt_req, fast_req
+
+
+def _estimate_remaining_pacing(meta: dict, remaining: int) -> int:
+    if remaining <= 0:
+        return 0
+    params = meta.get('parameters') or {}
+    total = max(1, int(meta.get('total_tasks') or remaining))
+    try:
+        s_d = dt.date.fromisoformat(params.get('start', ''))
+        e_d = dt.date.fromisoformat(params.get('end', ''))
+        num_days = max(1, (e_d - s_d).days + 1)
+        origins = params.get('origins') or []
+        destinations = params.get('destinations') or []
+        overlap = len(set(origins) & set(destinations))
+        pairs_cnt = len(origins) * len(destinations) - overlap
+        if pairs_cnt > 0:
+            roundtrip = bool(params.get('roundtrip', True))
+            low = int(params.get('min') or 1)
+            high = int(params.get('max') or low)
+            singles = pairs_cnt * num_days
+            quotes = 0
+            if roundtrip:
+                singles += pairs_cnt * (num_days + high - low) - overlap * (overlap - 1) * max(0, num_days - low)
+                if not params.get('split_only'):
+                    quotes = pairs_cnt * num_days * (high - low + 1)
+            full_req, _ = _estimate_network_requests(params, num_days, singles, quotes)
+            scaled_req = max(1, round(full_req * remaining / max(1, singles + quotes)))
+            return _estimate_pacing_seconds(min(remaining, scaled_req))
+    except (ValueError, TypeError):
+        pass
+    return _estimate_pacing_seconds(remaining)
+
+
 @app.post('/api/estimate')
 def estimate(p: dict):
     try:
-        normalized, tasks = plan(p)
-        with db() as conn:
-            keys = set() if normalized.get('refresh_prices') else {
-                r[0] for r in conn.execute('SELECT key FROM cache WHERE stamp > ?', (_cache_cutoff(),))
-            }
+        normalized, num_days, single_count, quote_count = _plan_shape(p)
+        total = single_count + quote_count
+        cached = fast_cached = 0
+        with read_db() as conn:
+            cutoff = _cache_cutoff()
+            if not normalized.get('refresh_prices') and conn.execute(
+                'SELECT 1 FROM cache WHERE stamp > ? LIMIT 1', (cutoff,)
+            ).fetchone():
+                for batch in batched(_ordered_tasks(normalized, num_days), 512):
+                    keys = {_task_cache_key(t, normalized): not t[3] for t in batch}
+                    placeholders = ','.join('?' for _ in keys)
+                    hits = conn.execute(
+                        f'SELECT key FROM cache WHERE key IN ({placeholders}) AND stamp > ?', (*keys, cutoff)
+                    )
+                    for (key,) in hits:
+                        cached += 1
+                        fast_cached += keys[key]
             pause_info = _current_source_pause(conn)
-        cached = sum(cache_key(t) in keys for t in tasks)
-        network_tasks = len(tasks) - cached
+        network_tasks = total - cached
+        network_requests, fast_network_requests = _estimate_network_requests(
+            normalized, num_days, single_count, quote_count, cached=cached, fast_cached=fast_cached
+        )
         wait_seconds = max(0, round(pause_info['remaining']))
         resp = {
-            'tasks': len(tasks),
+            'tasks': total,
             'cached': cached,
             'network_tasks': network_tasks,
-            'minimum_seconds': _estimate_pacing_seconds(network_tasks),
+            'network_requests': network_requests,
+            'minimum_seconds': _estimate_pacing_seconds(network_requests),
             'workers': WORKERS,
             'internal_limit_tasks': MAX_TASKS,
             'source_wait_seconds': wait_seconds,
@@ -3408,17 +4358,14 @@ def estimate(p: dict):
             'source_pause_code': pause_info['code'] if wait_seconds > 0 else None,
             'source_pause_reason': pause_info['reason'] if wait_seconds > 0 else None,
         }
-        if normalized.get('roundtrip') and not normalized.get('split_only'):
-            # Fast mode uses exactly the one-way tasks already present in the full plan.
-            fast_tasks = [task for task in tasks if not task[3]]
-            if len(fast_tasks) < len(tasks):
-                fast_cached = sum(cache_key(t) in keys for t in fast_tasks)
-                fast_net = len(fast_tasks) - fast_cached
-                resp['fast_tasks'] = len(fast_tasks)
-                resp['fast_network_tasks'] = fast_net
-                resp['fast_minimum_seconds'] = _estimate_pacing_seconds(fast_net)
+        if quote_count:
+            fast_net = single_count - fast_cached
+            resp['fast_tasks'] = single_count
+            resp['fast_network_tasks'] = fast_net
+            resp['fast_network_requests'] = fast_network_requests
+            resp['fast_minimum_seconds'] = _estimate_pacing_seconds(fast_network_requests)
         return resp
-    except Exception as exc:
+    except ValueError as exc:
         raise HTTPException(400, str(exc))
 
 
@@ -3442,25 +4389,98 @@ def _previous_search(parameters: dict, requested_id: str | None) -> str | None:
 
 
 @app.post('/api/searches')
-def create(p: dict):
+def create(p: dict, request_id: Annotated[str | None, Header(alias='Idempotency-Key')] = None):
     try:
+        if request_id is not None:
+            try:
+                request_id = uuid.UUID(request_id).hex
+            except ValueError as exc:
+                raise ValueError('Identificativo della richiesta non valido') from exc
         normalized, tasks = plan(p)
-    except Exception as exc:
+    except ValueError as exc:
         raise HTTPException(400, str(exc))
     requested_id = normalized.pop('previous_search_id', None)
     if normalized.get('refresh_prices'):
         previous_id = _previous_search(normalized, requested_id)
         if previous_id:
             normalized['previous_search_id'] = previous_id
-    return public(_create_search_record(normalized, tasks))
+    return public(_create_search_record(normalized, tasks, request_id))
+
+
+def get(i: str, page: int = 1, direct: bool = False, *, known_offers: int | None = None,
+        expand_budget: bool = False):
+    if page < 1:
+        raise HTTPException(400, 'Pagina non valida')
+    try:
+        return public(i, page=page, direct=direct, known_offers=known_offers, expand_budget=expand_budget)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+
+
+def _unchanged(search_id: str, revision: int, flights: int) -> bool:
+    with read_db() as conn:
+        row = conn.execute('SELECT revision, status FROM searches WHERE id = ?', (search_id,)).fetchone()
+    return bool(row and row[0] == revision and row[1] == 'running' and in_flight_count(search_id) == flights)
 
 
 @app.get('/api/searches/{i}')
-def get(i: str, page: int = 1, direct: bool = False):
-    try:
-        return public(i, page=page, direct=direct)
-    except ValueError as exc:
-        raise HTTPException(404, str(exc))
+async def search_view(i: str, page: int = 1, direct: bool = False, since: int | None = None,
+                      flights: int = 0, known_offers: int | None = None, expand_budget: bool = False):
+    """Optional long poll. Subscribe before checking to avoid losing the last commit."""
+    if since is not None:
+        pair = (asyncio.get_running_loop(), asyncio.Event())
+        with _view_lock:
+            _view_listeners[i].add(pair)
+        try:
+            if await run_in_threadpool(_unchanged, i, since, flights):
+                try:
+                    await asyncio.wait_for(pair[1].wait(), timeout=6)
+                except TimeoutError:
+                    pass
+        finally:
+            with _view_lock:
+                _view_listeners[i].discard(pair)
+                if not _view_listeners[i]:
+                    del _view_listeners[i]
+    return await run_in_threadpool(get, i, page, direct, known_offers=known_offers, expand_budget=expand_budget)
+
+
+@app.get('/api/searches/{i}/reusable')
+def reusable(i: str):
+    """Count potential cache hits once on demand, outside the progress polling path."""
+    with read_db() as conn:
+        meta_row = conn.execute('SELECT status, parameters_json FROM searches WHERE id = ?', (i,)).fetchone()
+        if not meta_row or meta_row[0] != 'running':
+            return {'count': 0}
+        parameters = json.loads(meta_row[1])
+        cutoff = _cache_cutoff()
+        if not conn.execute('SELECT 1 FROM cache WHERE stamp > ? LIMIT 1', (cutoff,)).fetchone():
+            return {'count': 0}
+        with _in_flight_lock:
+            busy = set(_in_flight_tasks.get(i, ()))
+        rows = conn.execute("""
+            SELECT task_index, origin, destination, dep_date, ret_date
+            FROM search_tasks WHERE search_id = ? AND status = 'pending'
+        """, (i,))
+        count = 0
+        for batch in batched((_task_cache_key(row[1:], parameters) for row in rows if row[0] not in busy), 512):
+            placeholders = ','.join('?' for _ in batch)
+            count += conn.execute(
+                f'SELECT COUNT(*) FROM cache WHERE key IN ({placeholders}) AND stamp > ?',
+                (*batch, cutoff),
+            ).fetchone()[0]
+    return {'count': count}
+
+
+@app.post('/api/searches/{i}/use-cache')
+def use_saved_prices(i: str):
+    """One explicit sweep. Preserve completed work, active requests and the original search ID."""
+    with db() as conn:
+        after = -1
+        while after is not None and _search_is_running(i, conn):
+            after = _scan_cache(conn, i, (), after, include_saved=True)
+    wake_worker()
+    return get(i)
 
 
 @app.post('/api/searches/{i}/{action}')
@@ -3527,17 +4547,17 @@ def action(i: str, action: str):
         ):
             _pace_source_recovery(0)
         wake_worker()
+    _notify_views(i)
     return public(i)
 
 
-@app.get('/api/airports')
 def airports():
     if not AIRPORTS_PATH.exists():
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             raw = opener.open(
                 'https://davidmegginson.github.io/ourairports-data/airports.csv',
-                timeout=40,
+                timeout=10,
             ).read().decode('utf-8-sig')
             rows = [
                 {
@@ -3552,15 +4572,60 @@ def airports():
                 for r in csv.DictReader(io.StringIO(raw))
                 if len(r['iata_code']) == 3 and r['scheduled_service'] == 'yes' and r['type'] != 'closed'
             ]
-            AIRPORTS_PATH.write_text(json.dumps(rows), encoding='utf8')
+            temp = AIRPORTS_PATH.with_suffix(f'.{uuid.uuid4().hex}.tmp')
+            try:
+                temp.write_text(json.dumps(rows), encoding='utf8')
+                temp.replace(AIRPORTS_PATH)
+            finally:
+                temp.unlink(missing_ok=True)
         except Exception as exc:
             raise HTTPException(503, 'Catalogo non disponibile: ' + str(exc))
     return json.loads(AIRPORTS_PATH.read_text(encoding='utf8'))
 
 
+@lru_cache(maxsize=4)
+def _encoded_json(path: Path, version: str, compressed: bool) -> bytes:
+    data = path.read_bytes()
+    return gzip.compress(data, compresslevel=5, mtime=0) if compressed else data
+
+
+def _catalog_response(request: Request, path: Path) -> Response:
+    # These are already serialized local datasets. Reuse compressed bytes and
+    # let browsers revalidate without re-sending megabytes on every reload.
+    stat = path.stat()
+    version = f'{stat.st_mtime_ns:x}-{stat.st_size:x}'
+    etag = f'W/"{version}"'
+    headers = {'ETag': etag, 'Vary': 'Accept-Encoding', 'Cache-Control': 'public, max-age=3600'}
+    tags = request.headers.get('if-none-match', '').split(',')
+    if any(tag.strip() in ('*', etag, etag[2:]) for tag in tags):
+        return Response(status_code=304, headers=headers)
+    compressed = False
+    for token in request.headers.get('accept-encoding', '').lower().split(','):
+        encoding, _, quality = token.strip().partition(';')
+        if encoding.strip() == 'gzip':
+            try:
+                compressed = not quality or float(quality.strip().removeprefix('q=')) > 0
+            except ValueError:
+                pass
+    headers['Content-Encoding'] = 'gzip' if compressed else 'identity'
+    return Response(_encoded_json(path, version, compressed), media_type='application/json', headers=headers)
+
+
+@app.get('/api/airports')
+def airport_catalog(request: Request):
+    if not AIRPORTS_PATH.exists():
+        airports()
+    return _catalog_response(request, AIRPORTS_PATH)
+
+
+@app.get('/static/world.json', include_in_schema=False)
+def basemap(request: Request):
+    return _catalog_response(request, ROOT / 'static' / 'world.json')
+
+
 @app.get('/')
 def index():
-    return FileResponse(ROOT / 'index.html')
+    return FileResponse(ROOT / 'index.html', headers={'Cache-Control': 'no-cache'})
 
 
 app.mount('/static', StaticFiles(directory=ROOT / 'static'), name='static')

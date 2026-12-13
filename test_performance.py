@@ -858,7 +858,8 @@ class PerformanceTests(unittest.TestCase):
         sid = app.create(self.p)['id']
         task = app.load(sid)['tasks'][0]
         with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0):
-            client.return_value.get.return_value = SimpleNamespace(status_code=200, text='<title>Verifying...</title>')
+            client.return_value.get.return_value = SimpleNamespace(
+                status_code=200, text='<title>Verifying...</title><form action="/sorry/index"></form>')
             app.run_task(sid, 0, task)
             self.assertEqual(client.return_value.get.call_count, 1)
             failed = app.get(sid)
@@ -1411,7 +1412,7 @@ class PerformanceTests(unittest.TestCase):
 
         app.action(sid, 'resume')
         stop = threading.Event()
-        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0), patch.object(app, 'RECOVERY_INTERVAL', 0):
+        with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0), patch.object(app, 'RECOVERY_INTERVAL', 0), patch.object(app, 'MAX_BATCH_AIRPORTS', 1):
             client.return_value.get.side_effect = fake_get
             w_thread = threading.Thread(target=app.worker, args=(stop,))
             w_thread.start()
@@ -1499,7 +1500,7 @@ class PerformanceTests(unittest.TestCase):
                 sid = app.create(p)['id']
                 queried_cold = []
                 stop = threading.Event()
-                with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0):
+                with patch.object(app, 'Client') as client, patch.object(app, 'REQUEST_INTERVAL', 0), patch.object(app, 'MAX_BATCH_AIRPORTS', 1):
                     def fake_get_cold(*a, **kw):
                         task = tfs_map[kw['params']['tfs']]
                         queried_cold.append(task)
@@ -1791,6 +1792,7 @@ class PerformanceTests(unittest.TestCase):
                 patch.object(app, 'parse_flights_outcome', side_effect=fast_or_real_parse), \
                 patch.object(app, 'REQUEST_INTERVAL', 0), \
                 patch.object(app, 'RECOVERY_INTERVAL', 0), \
+                patch.object(app, 'MAX_BATCH_AIRPORTS', 1), \
                 patch.object(app, 'Client') as client:
             client.return_value.get.side_effect = simulated_get
 
@@ -1891,6 +1893,291 @@ class PerformanceTests(unittest.TestCase):
         first_offer_ms = (first_offer_at['ts'] - t_start) * 1000.0
         self.assertLess(p95_progress_ms, 100.0, f'Progress read p95 too high: {p95_progress_ms:.2f} ms')
         self.assertGreaterEqual(first_offer_ms, 0.0)
+
+
+def _multi_response_html(
+    origs: tuple[str, ...],
+    dests: tuple[str, ...],
+    dep_date: str,
+    offers_spec: dict[tuple[str, str], list[int | None]],
+    *,
+    roundtrip: bool = False,
+) -> str:
+    leg0 = [[[o, 0] for o in origs], [[d, 0] for d in dests]]
+    leg1 = [[[d, 0] for d in dests], [[o, 0] for o in origs]]
+    rows = []
+    template_row = _FLIGHT_GROUPS_TEMPLATE[2][0][0]
+    y, m, d_num = map(int, dep_date.split('-'))
+    idx = 0
+    for o in origs:
+        for d in dests:
+            if o == d:
+                continue
+            for price in offers_spec.get((o, d), ()):
+                row = json.loads(json.dumps(template_row))
+                seg = row[0][2][0]
+                seg[3] = o
+                seg[6] = d
+                seg[8] = [8 + (idx % 12), 0]
+                seg[10] = [10 + (idx % 12), 0]
+                seg[20] = [y, m, d_num]
+                seg[21] = [y, m, d_num]
+                row[0][3] = o
+                row[0][4] = [y, m, d_num]
+                row[0][6] = d
+                row[0][7] = [y, m, d_num]
+                row[1] = [[], f'unp-{idx}'] if price is None else [[None, price], f'tok-{idx}']
+                rows.append(row)
+                idx += 1
+    if not rows:
+        data = json.loads(json.dumps(_NO_RESULTS_TEMPLATE))
+        data[1] = [leg0, leg1] if roundtrip else [leg0]
+    else:
+        data = json.loads(json.dumps(_FLIGHT_GROUPS_TEMPLATE))
+        data[1] = [leg0, leg1] if roundtrip else [leg0]
+        data[2] = [rows]
+        data[3] = None
+    return (
+        '<html><script class="ds:1">AF_initDataCallback({key: "ds:1", data:'
+        + json.dumps(data)
+        + ', sideChannel: {}});</script></html>'
+    )
+
+
+class MultiAirportBatchTests(unittest.TestCase):
+    def setUp(self):
+        Path('.runtime').mkdir(exist_ok=True)
+        self.today_patch = patch.object(app, 'current_date', return_value=REF_TODAY)
+        self.today_patch.start()
+        self.old_db = app.DB
+        self.test_db = Path('.runtime') / f'batch-{app.uuid.uuid4().hex}.sqlite3'
+        app.DB = self.test_db
+        app.clear_result_cache()
+        self.enterContext(patch.object(app, 'last_call', None))
+        self.enterContext(patch.object(app, 'source_pause_until', 0.0))
+        self.enterContext(patch.object(app, 'source_recovery_until', 0.0))
+        self.enterContext(patch.object(app, '_passive_successes', None))
+
+    def tearDown(self):
+        self.today_patch.stop()
+        app.clear_result_cache()
+        app.DB = self.old_db
+        for suffix in ('', '-wal', '-shm'):
+            Path(str(self.test_db) + suffix).unlink(missing_ok=True)
+
+    def test_milano_bosnia_348_tasks_completes_in_29_batched_requests_with_exact_fares_and_cache(self):
+        p = {
+            'origins': ['MXP', 'LIN', 'BGY'],
+            'destinations': ['BNX', 'OMO', 'SJJ', 'TZL'],
+            'start': '2027-02-20',
+            'end': '2027-02-26',
+            'min': 4,
+            'max': 5,
+            'roundtrip': True,
+            'alternate': True,
+            'openjaw': True,
+            'refresh_prices': True,
+            'max_price': 100,
+        }
+        est = app.estimate(p)
+        self.assertEqual(est['tasks'], 348)
+        self.assertEqual(est['fast_tasks'], 180)
+        self.assertEqual(est['network_requests'], 29)
+        self.assertEqual(est['fast_network_requests'], 15)
+        self.assertLessEqual(est['minimum_seconds'], 10)
+
+        def simulated_result(req_params, should_continue, *, expected=None, on_http_attempt=None):
+            app._wait_for_source(should_continue)
+            if on_http_attempt:
+                on_http_attempt()
+            raw_o, raw_d, day, ret = expected
+            origs = (raw_o,) if isinstance(raw_o, str) else tuple(raw_o)
+            dests = (raw_d,) if isinstance(raw_d, str) else tuple(raw_d)
+            spec = {}
+            if not ret:
+                if 'MXP' in origs and 'SJJ' in dests and day == '2027-02-20':
+                    spec[('MXP', 'SJJ')] = [76]
+                if 'LIN' in origs and 'SJJ' in dests and day == '2027-02-20':
+                    spec[('LIN', 'SJJ')] = [136]
+                if 'SJJ' in origs and 'MXP' in dests and day == '2027-02-24':
+                    spec[('SJJ', 'MXP')] = [90]
+            else:
+                if 'MXP' in origs and 'SJJ' in dests and (day, ret) == ('2027-02-20', '2027-02-24'):
+                    spec[('MXP', 'SJJ')] = [144]
+                    spec[('LIN', 'SJJ')] = [169]
+            html = _multi_response_html(origs, dests, day, spec, roundtrip=bool(ret))
+            return app.parse_flights_outcome(
+                html, expected_origins=origs, expected_destinations=dests,
+                expected_date=day, expected_return_date=ret,
+            )
+
+        sid = app.create(p)['id']
+        stop = threading.Event()
+        with patch.object(app, 'REQUEST_INTERVAL', 0), patch.object(app, '_request_flights_result', simulated_result):
+            w = threading.Thread(target=app.worker, args=(stop,))
+            w.start()
+            try:
+                deadline = time.monotonic() + 8
+                while app.load_meta(sid)['status'] == 'running' and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            finally:
+                stop.set()
+                app.wake_worker()
+                w.join(timeout=5)
+
+        done_view = app.get(sid, expand_budget=True)
+        self.assertEqual(done_view['status'], 'complete')
+        self.assertEqual(done_view['done'], 348)
+        self.assertLessEqual(done_view['http_requests'], 29)
+        self.assertEqual(done_view['best_price'], 144.0)
+        self.assertTrue(any(r['kind'] == 'split' and r['price'] == 166.0 for r in done_view['results']))
+
+        # Warm replay with saved prices uses 0 HTTP requests!
+        sid_warm = app.create(dict(p, refresh_prices=False))['id']
+        stop2 = threading.Event()
+        with patch.object(app, '_request_flights_result', side_effect=AssertionError('unexpected HTTP')):
+            w2 = threading.Thread(target=app.worker, args=(stop2,))
+            w2.start()
+            try:
+                deadline = time.monotonic() + 5
+                while app.load_meta(sid_warm)['status'] == 'running' and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            finally:
+                stop2.set()
+                app.wake_worker()
+                w2.join(timeout=5)
+        warm_view = app.get(sid_warm, expand_budget=True)
+        self.assertEqual((warm_view['status'], warm_view['http_requests'], warm_view['best_price']), ('complete', 0, 144.0))
+
+    def test_strict_roundtrip_sweeps_empty_routes_and_verifies_roundtrip_only_fares(self):
+        p = {
+            'origins': ['MXP', 'BGY', 'TRN', 'LIN'],
+            'destinations': ['PFO', 'LCA'],
+            'start': '2027-02-18',
+            'end': '2027-02-20',
+            'min': 3,
+            'max': 3,
+            'roundtrip': True,
+            'alternate': False,
+            'openjaw': False,
+            'refresh_prices': True,
+        }
+
+        def simulated_result(req_params, should_continue, *, expected=None, on_http_attempt=None):
+            app._wait_for_source(should_continue)
+            if on_http_attempt:
+                on_http_attempt()
+            raw_o, raw_d, day, ret = expected
+            origs = (raw_o,) if isinstance(raw_o, str) else tuple(raw_o)
+            dests = (raw_d,) if isinstance(raw_d, str) else tuple(raw_d)
+            spec = {}
+            if not ret:
+                if 'MXP' in origs and 'PFO' in dests and day == '2027-02-18':
+                    spec[('MXP', 'PFO')] = [35]
+                if 'PFO' in origs and 'MXP' in dests and day == '2027-02-21':
+                    spec[('PFO', 'MXP')] = [40]
+                if 'BGY' in origs and 'LCA' in dests and day == '2027-02-19':
+                    spec[('BGY', 'LCA')] = [None]  # unpriced!
+            else:
+                # LIN->PFO has an A/R-only fare despite confirmed_empty one-way legs!
+                # Multi-airport sweep sees 62 EUR (open-jaw lower bound), strict 1x1 LIN<->PFO is 85 EUR!
+                if 'LIN' in origs and 'PFO' in dests and (day, ret) == ('2027-02-18', '2027-02-21'):
+                    spec[('LIN', 'PFO')] = [85 if len(origs) == 1 and len(dests) == 1 else 62]
+            html = _multi_response_html(origs, dests, day, spec, roundtrip=bool(ret))
+            return app.parse_flights_outcome(
+                html, expected_origins=origs, expected_destinations=dests,
+                expected_date=day, expected_return_date=ret,
+            )
+
+        sid = app.create(p)['id']
+        stop = threading.Event()
+        with patch.object(app, 'REQUEST_INTERVAL', 0), patch.object(app, '_request_flights_result', simulated_result):
+            w = threading.Thread(target=app.worker, args=(stop,))
+            w.start()
+            try:
+                deadline = time.monotonic() + 8
+                while app.load_meta(sid)['status'] == 'running' and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            finally:
+                stop.set()
+                app.wake_worker()
+                w.join(timeout=5)
+
+        view = app.public(sid, limit=20)
+        self.assertEqual(view['status'], 'complete')
+        self.assertLess(view['http_requests'], view['total_tasks'] // 2)
+        # Split MXP<->PFO = 75 EUR, and strict LIN<->PFO A/R = 85 EUR (NOT the 62 EUR open-jaw sweep price!)
+        results = view['results']
+        self.assertEqual(results[0]['price'], 75.0)
+        lin_rt = [r for r in results if r['kind'] == 'roundtrip' and r['origin'] == 'LIN' and r['destination'] == 'PFO']
+        self.assertEqual(len(lin_rt), 1)
+        self.assertEqual(lin_rt[0]['price'], 85.0)
+        # Unpriced BGY->LCA was recorded as unpriced_tasks == 1
+        self.assertEqual(view['unpriced_tasks'], 1)
+
+    def test_overlapping_airports_partition_disjointly_and_batch_error_falls_back_to_singles(self):
+        origins = ['MXP', 'LIN', 'BGY', 'FCO', 'NAP', 'VCE', 'BLQ', 'TRN', 'PSA']
+        destinations = ['MXP', 'LIN', 'BGY', 'BCN']
+        pairs = [(o, d, (o, d)) for o in origins for d in destinations if o != d]
+        batches = app._partition_route_batches(pairs, max_origins=7, max_destinations=7)
+        covered_all = []
+        for o_b, d_b, items in batches:
+            self.assertLessEqual(len(o_b), 7)
+            self.assertLessEqual(len(d_b), 7)
+            self.assertTrue(set(o_b).isdisjoint(d_b))
+            covered_all.extend(item[2] for item in items)
+        self.assertCountEqual(covered_all, [(o, d) for o, d, _ in pairs])
+
+        # Verify batch callback_error falls back cleanly so only the single failing route is deferred
+        p = {
+            'origins': ['MXP', 'LIN', 'BGY'],
+            'destinations': ['SJJ', 'OMO'],
+            'start': '2027-02-20',
+            'end': '2027-02-20',
+            'roundtrip': False,
+            'refresh_prices': True,
+        }
+
+        def flaky_result(req_params, should_continue, *, expected=None, on_http_attempt=None):
+            if on_http_attempt:
+                on_http_attempt()
+            raw_o, raw_d, day, ret = expected
+            origs = (raw_o,) if isinstance(raw_o, str) else tuple(raw_o)
+            dests = (raw_d,) if isinstance(raw_d, str) else tuple(raw_d)
+            if 'OMO' in dests and (len(origs) > 1 or len(dests) > 1 or origs == ('LIN',)):
+                raise app.CallbackStatusError(
+                    'callback fail',
+                    diagnostic=app.SourceDiagnostic(outcome=app.OUTCOME_CALLBACK_ERROR, code='callback_error', key=('LIN', 'OMO', day, '')),
+                )
+            spec = {('MXP', 'SJJ'): [76]} if ('MXP' in origs and 'SJJ' in dests) else {}
+            html = _multi_response_html(origs, dests, day, spec)
+            return app.parse_flights_outcome(html, expected_origins=origs, expected_destinations=dests, expected_date=day)
+
+        sid = app.create(p)['id']
+        stop = threading.Event()
+        with patch.object(app, 'REQUEST_INTERVAL', 0), patch.object(app, 'CALLBACK_BACKOFF', ()), \
+                patch.object(app, '_request_flights_result', flaky_result):
+            w = threading.Thread(target=app.worker, args=(stop,))
+            w.start()
+            try:
+                deadline = time.monotonic() + 5
+                while app.load_meta(sid)['status'] == 'running' and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            finally:
+                stop.set()
+                app.wake_worker()
+                w.join(timeout=5)
+
+        view = app.public(sid)
+        self.assertEqual(view['done'], 5)
+        self.assertEqual(view['deferred_tasks'], 1)
+        self.assertEqual(view['best_price'], 76.0)
+
+    def test_passive_recovery_survives_restart(self):
+        diag = app.SourceDiagnostic(outcome=app.OUTCOME_RESTRICTION, code='traffic_verification', fields=('title',))
+        app._persist_source_pause(0, recovery=True, code='traffic_verification', reason='verify', http_status=200, diagnostic=diag)
+        app.restore_source_state(force=True)
+        self.assertEqual(app._passive_successes, 0)
 
 
 if __name__ == '__main__':

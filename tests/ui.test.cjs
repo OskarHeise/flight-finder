@@ -781,6 +781,22 @@ test('fast split-only option hides on one-way, shows hint in estimate, and sends
   assert.equal(e.get('fastMode').hidden, false);
 });
 
+test('verification distinguishes an automatic restart from a required manual resume', () => {
+  const { elements: e, context } = setup();
+  const view = {
+    status: 'running', block_code: 'traffic_verification', source_wait_seconds: 58,
+    done: 0, total_tasks: 348, total_results: 0, results: [], revision: 1,
+  };
+  context.applyJobView(view, 'verify', 1, false);
+  assert.match(e.get('status').textContent, /ripresa automatica tra 58 s/);
+  assert.equal(e.get('resume').hidden, true);
+  assert.equal(e.get('error').textContent, '');
+  context.applyJobView({ ...view, status: 'blocked', revision: 2 }, 'verify', 1, false);
+  assert.equal(e.get('resume').textContent, 'Riprendi dopo la pausa');
+  assert.equal(e.get('resume').disabled, false);
+  assert.match(e.get('error').textContent, /verifica del traffico/);
+});
+
 test('callback cooldown shows automatic recovery and allows cancellation without manual resume', () => {
   const { elements: e, context } = setup();
   const view = {
@@ -915,6 +931,7 @@ test('estimate distinguishes internal pacing limit and reports active source pau
         json: async () => ({
           tasks: 168,
           cached: 12,
+          network_requests: 22,
           minimum_seconds: 180,
           fast_tasks: 88,
           source_wait_seconds: 90,
@@ -928,6 +945,7 @@ test('estimate distinguishes internal pacing limit and reports active source pau
   await e.get('estimate').onclick();
   const txt = e.get('estimateText').textContent;
   assert.match(txt, /168 richieste/);
+  assert.match(txt, /22 chiamate raggruppate/);
   assert.match(txt, /limite interno/);
   assert.match(txt, /88 con Ricerca rapida/);
   assert.match(txt, /pausa fonte attiva \(2 min, Retry-After\)/);

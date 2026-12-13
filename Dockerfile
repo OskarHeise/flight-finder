@@ -11,7 +11,7 @@ RUN python -m pip install --no-cache-dir -r requirements.txt
 
 RUN useradd --system --user-group --home-dir /data flightfinder \
     && install -d -o flightfinder -g flightfinder /data
-COPY app.py flight_source.py index.html airports.json airport_timezones.json ./
+COPY app.py flight_source.py fare_index.py index.html airports.json airport_timezones.json ./
 COPY static/ ./static/
 
 USER flightfinder

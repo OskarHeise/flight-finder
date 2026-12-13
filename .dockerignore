@@ -2,6 +2,7 @@
 !requirements.txt
 !app.py
 !flight_source.py
+!fare_index.py
 !index.html
 !airports.json
 !airport_timezones.json

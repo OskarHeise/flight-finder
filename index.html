@@ -7,9 +7,11 @@
   <meta name="description" content="Confronta voli da più aeroporti, con date flessibili e un budget a scelta.">
   <title>Flight Finder — Trova il tuo prossimo volo</title>
   <link rel="icon" type="image/svg+xml" href="/static/images/flight.svg">
-  <link rel="stylesheet" href="/static/leaflet.css">
+  <link rel="preload" href="/static/fonts/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/static/fonts/dm-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/api/airports" as="fetch" crossorigin>
+  <link rel="stylesheet" href="/static/leaflet.css" media="print" id="mapStyles">
   <link rel="stylesheet" href="/static/style.css">
-  <script defer src="/static/leaflet.js"></script>
   <script defer src="/static/map.js"></script>
   <script defer src="/static/app.js"></script>
 </head>
@@ -63,6 +65,15 @@
     <symbol id="i-person" viewBox="0 0 24 24">
       <circle cx="12" cy="7" r="3"/><path d="M5 20v-1a7 7 0 0 1 14 0v1"/>
     </symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24">
+      <path d="M20 5v5h-5m5 0A8 8 0 1 0 19 16"/>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24">
+      <path d="m5 12 4 4L19 6"/>
+    </symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24">
+      <path d="m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1ZM14 6l4 4"/>
+    </symbol>
   </svg>
   <a class="skip-link" href="#ricerca">Salta alla ricerca</a>
   <header class="site-header">
@@ -74,7 +85,7 @@
       <nav aria-label="Navigazione principale">
         <a href="#ricerca">Ricerca</a>
         <a href="#mappa">Mappa</a>
-        <a href="#offerte">Risultati</a>
+        <a href="#offerte" id="resultsLink">Risultati</a>
       </nav>
       <button id="historyToggle" class="secondary" type="button" popovertarget="historyPanel" aria-label="Ricerche recenti">
         <svg class="icon" aria-hidden="true"><use href="#i-history"/></svg> <span>Ricerche recenti</span>
@@ -178,7 +189,10 @@
           </details>
           <button id="estimate" type="button" class="text-btn"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>Stima tempi</button>
         </div>
-        <p id="estimateText" role="status" hidden>Stima di richieste e tempi</p>
+        <div class="estimate-box">
+          <p id="estimateText" role="status" hidden>Stima di richieste e tempi</p>
+          <button type="button" class="text-btn" id="useFast" hidden>Passa alla rapida · solo biglietti separati</button>
+        </div>
         <p id="formError" class="error" role="alert"></p>
         <button id="search" type="submit" class="primary search-submit">
           <span id="searchLabel">Trova voli</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>
@@ -189,6 +203,7 @@
         <div class="panel-head">
           <h2 id="map-title">Mappa aeroporti</h2>
           <p id="catalog" role="status">Caricamento aeroporti…</p>
+          <button type="button" class="text-btn" id="retryCatalog" hidden>Ricarica catalogo</button>
         </div>
         <div class="map-tools">
           <div class="segmented shape-tools" role="group" aria-label="Strumento della mappa">
@@ -202,7 +217,8 @@
           </select>
         </div>
         <div class="map-frame">
-          <div id="map" aria-label="Mappa degli aeroporti" aria-describedby="mapHint"></div>
+          <div id="map" aria-label="Mappa degli aeroporti" aria-describedby="mapHint" aria-busy="true"></div>
+          <button type="button" class="secondary" id="retryMap" hidden>Ricarica mappa</button>
           <div class="map-legend" aria-label="Legenda">
             <span><i class="route-dot origin-dot" aria-hidden="true"></i> Partenza</span>
             <span><i class="route-dot destination-dot" aria-hidden="true"></i> Destinazione</span>
@@ -230,11 +246,12 @@
           <h2 id="results-title" tabindex="-1">Risultati</h2>
           <p id="resultsTrip" class="results-trip" hidden></p>
         </div>
-        <span class="source">Prezzi da Google Flights</span>
+        <span class="source" id="sourceLabel">Prezzi da Google Flights</span>
+        <a href="#ricerca" class="secondary" id="editTrip" hidden><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg> Modifica viaggio</a>
       </div>
       <div id="searchProgress" class="search-progress" hidden>
         <div class="metrics">
-          <div><span>Miglior prezzo</span><strong id="bestPrice">—</strong><span id="priceChange"></span></div>
+          <div><span id="priceLabel">Miglior prezzo</span><strong id="bestPrice">—</strong><span id="priceChange"></span></div>
           <div><span>Offerte trovate</span><strong id="offerCount">0</strong></div>
           <div><span>Avanzamento</span><strong id="completion">0%</strong></div>
           <div><span>Tempo residuo</span><strong id="eta">—</strong></div>
@@ -245,10 +262,14 @@
             <button id="cancel" class="secondary" type="button" disabled>Ferma</button>
             <button id="resume" class="secondary" type="button" disabled>Riprendi</button>
             <button id="refreshPrices" class="secondary" type="button" hidden disabled
-                    title="Ripeti la ricerca su Google Flights e conserva i risultati precedenti">Aggiorna prezzi</button>
+                    title="Ripeti la ricerca su Google Flights e conserva i risultati precedenti"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg> Aggiorna prezzi</button>
           </div>
         </div>
         <progress aria-label="Avanzamento ricerca" id="progress" max="1" value="0"></progress>
+        <div id="reusePrompt" class="reuse-prompt" hidden>
+          <span id="reuseHint"></span>
+          <button type="button" class="secondary" id="use-cache">Usa prezzi salvati</button>
+        </div>
         <details id="diagnostics" class="diagnostics" hidden>
           <summary>Dettagli della ricerca</summary>
           <p id="taskDetails"></p>
@@ -256,9 +277,13 @@
       </div>
       <p id="error" class="error" role="alert"></p>
       <p id="coverage" class="notice" role="status"></p>
+      <p id="connection" class="notice" role="status"></p>
       <div id="resultsToolbar" class="results-toolbar" hidden>
         <p id="resultsFilter">In ordine di prezzo</p>
-        <label class="check" title="Esclude le quotazioni con ritorno ancora da scegliere"><input id="direct" type="checkbox"> Solo diretti verificati</label>
+        <div class="result-filters">
+          <label class="check" id="expandBudgetLabel" hidden><input id="expandBudget" type="checkbox"> Includi oltre il budget</label>
+          <label class="check" title="Esclude le quotazioni con ritorno ancora da scegliere"><input id="direct" type="checkbox"> Solo diretti verificati</label>
+        </div>
       </div>
       <div id="results" class="result-list">
         <div class="empty">

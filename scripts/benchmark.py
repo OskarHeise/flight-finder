@@ -28,31 +28,30 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
     return sorted_values[idx]
 
 
-def benchmark_search_queue(params: dict) -> None:
+def benchmark_search_queue(params: dict, label: str = 'Search queue') -> None:
     _, tasks = app.plan(params)
     template = json.loads((app.ROOT / 'tests/fixtures/no-results.json').read_text(encoding='utf8'))
-    html_by_tfs = {}
-    for o, d, day, ret in tasks:
-        legs = [app.FlightQuery(date=day, from_airport=o, to_airport=d)]
-        if ret:
-            legs.append(app.FlightQuery(date=ret, from_airport=d, to_airport=o))
-        q = app.create_query(
-            flights=legs,
-            currency='EUR',
-            language='en',
-            trip='round-trip' if ret else 'one-way',
-            hide_separate_and_self_transfer=True,
-        )
-        data = json.loads(json.dumps(template))
-        data[1] = [[o, d], [d, o]] if ret else [[o, d]]
-        html_by_tfs[q.params()['tfs']] = (
-            '<script class="ds:1">AF_initDataCallback({key:"ds:1",data:' + json.dumps(data) + ',sideChannel:{}});</script>'
-        )
 
-    def slow_response(*args, **kwargs):
+    def simulated_result(req_params, should_continue, *, expected=None, on_http_attempt=None):
+        app._wait_for_source(should_continue)
+        if on_http_attempt:
+            on_http_attempt()
         time.sleep(0.25)
-        tfs = (kwargs.get('params') or {}).get('tfs')
-        return SimpleNamespace(status_code=200, text=html_by_tfs[tfs])
+        raw_o, raw_d, day, ret = expected
+        origs = (raw_o,) if isinstance(raw_o, str) else tuple(raw_o)
+        dests = (raw_d,) if isinstance(raw_d, str) else tuple(raw_d)
+        data = json.loads(json.dumps(template))
+        leg0 = [[[o, 0] for o in origs], [[d, 0] for d in dests]]
+        leg1 = [[[d, 0] for d in dests], [[o, 0] for o in origs]]
+        data[1] = [leg0, leg1] if ret else [leg0]
+        html = '<script class="ds:1">AF_initDataCallback({key:"ds:1",data:' + json.dumps(data) + ',sideChannel:{}});</script>'
+        return app.parse_flights_outcome(
+            html,
+            expected_origins=origs,
+            expected_destinations=dests,
+            expected_date=day,
+            expected_return_date=ret,
+        )
 
     for warm in (False, True):
         if warm:
@@ -61,11 +60,10 @@ def benchmark_search_queue(params: dict) -> None:
                     offer = test_engine.make_offer(origin, dest, day, 80, return_date=ret,
                                                    kind='roundtrip' if ret else 'oneway')
                     conn.execute('INSERT OR REPLACE INTO cache VALUES (?, ?, ?)',
-                                 (app.cache_key((origin, dest, day, ret)), time.time(), json.dumps([offer])))
+                                 (app._task_cache_key((origin, dest, day, ret), params), time.time(), json.dumps([offer])))
 
         stop = threading.Event()
-        with patch.object(app, 'REQUEST_INTERVAL', 0.04), patch.object(app, 'Client') as client:
-            client.return_value.get.side_effect = slow_response
+        with patch.object(app, 'REQUEST_INTERVAL', 0.04), patch.object(app, '_request_flights_result', simulated_result):
             worker = threading.Thread(target=app.worker, args=(stop,))
             worker.start()
             try:
@@ -77,9 +75,11 @@ def benchmark_search_queue(params: dict) -> None:
                 view = app.public(sid)
                 assert meta['status'] == 'complete' and meta['done'] == len(tasks), meta
                 assert meta['cached'] == (len(tasks) if warm else 0)
-                expected_http = view['verified_tasks'] - view['cached']
-                assert client.return_value.get.call_count == expected_http, (client.return_value.get.call_count, view)
-                print(f'Search queue ({len(tasks)} tasks, {meta["cached"]} cached, {view["superfluous_tasks"]} superfluous, '
+                if warm:
+                    assert view['http_requests'] == 0, view
+                else:
+                    assert 0 < view['http_requests'] < len(tasks), view
+                print(f'{label} ({len(tasks)} tasks, {meta["cached"]} cached, {view["superfluous_tasks"]} superfluous, '
                       f'{view["http_requests"]} HTTP, 250 ms simulated latency, 40 ms pacing): {elapsed:.3f} s')
             finally:
                 stop.set()
@@ -313,7 +313,19 @@ def benchmark_end_to_end() -> None:
                 server.should_exit = True
                 srv_thread.join(timeout=5)
 
-            benchmark_search_queue(default_p)
+            benchmark_search_queue(default_p, 'Default 7d queue')
+            bosnia_p = {
+                'origins': ['MXP', 'LIN', 'BGY'],
+                'destinations': ['BNX', 'OMO', 'SJJ', 'TZL'],
+                'start': start.isoformat(),
+                'end': (start + dt.timedelta(days=6)).isoformat(),
+                'min': 4,
+                'max': 5,
+                'roundtrip': True,
+                'alternate': True,
+                'openjaw': True,
+            }
+            benchmark_search_queue(bosnia_p, 'Milano->Bosnia 348-task multi-airport queue')
     finally:
         app.clear_result_cache()
         app.DB = old_db
