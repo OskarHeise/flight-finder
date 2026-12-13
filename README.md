@@ -2,7 +2,22 @@
 
 Web app personale gratuita per confrontare voli con aeroporti multipli, date flessibili e un budget massimo opzionale. Supporta quotazioni A/R e combinazioni di biglietti singoli separati. Usa Python 3.12, FastAPI, fast-flights 3.1.0, Leaflet 1.9.4 e SQLite.
 
-## Installazione e avvio da checkout pulito
+## Avvio con Docker Desktop su Windows
+
+1. Apri Docker Desktop in modalità container Linux e attendi che il motore sia pronto.
+2. Apri PowerShell nella cartella che contiene `compose.yaml` ed esegui il comando seguente al primo avvio e dopo ogni aggiornamento del codice.
+
+```powershell
+docker compose up -d --build --wait
+```
+
+Apri [Flight Finder su Docker](http://localhost:8011). La porta 8011 permette di usare contemporaneamente la versione Python locale sulla 8010. In Docker Desktop, sotto **Containers → flight-finder**, puoi fermare e riavviare il servizio **web** con **Stop** e **Start**. Se il servizio era in esecuzione, riparte al successivo avvio di Docker Desktop. Per diagnosticare problemi apri **Logs** nel container oppure esegui `docker compose logs --tail 100 web`.
+
+Docker salva cronologia e cache in `/data/searches.sqlite3` sul volume `flight-finder_data`. Al primo avvio la cronologia Docker è vuota. L'avvio con `start.ps1` usa un database separato nella cartella del progetto. Il volume sopravvive agli aggiornamenti e a `docker compose down`. Il comando `docker compose down -v` elimina anche i dati del volume.
+
+Per impostazione predefinita il sito è accessibile solo dal PC. Per usarlo anche dal telefono sulla stessa rete domestica, crea un file `.env` accanto a `compose.yaml` con `FLIGHT_FINDER_HOST=0.0.0.0`, poi esegui `docker compose up -d --wait` e apri `http://IP-DEL-PC:8011`. L'app è priva di autenticazione, quindi limita l'accesso alla rete privata. Per cambiare porta aggiungi al file `.env` la riga `FLIGHT_FINDER_PORT=8012`, riesegui lo stesso comando e usa la nuova porta nell'indirizzo.
+
+## Installazione e avvio con Python su Windows
 Il progetto utilizza Python 3.12 in un ambiente virtuale locale `.venv`. Se `.venv` manca, `start.ps1` termina con codice `1` e stampa i comandi di installazione.
 
 Con `uv` (consigliato su sistemi dove Python globale è una versione diversa):

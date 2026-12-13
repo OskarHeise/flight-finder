@@ -55,7 +55,7 @@ from flight_source import (
 )
 
 ROOT = Path(__file__).parent
-DB = ROOT / 'searches.sqlite3'
+DB = Path(os.environ.get('FLIGHT_FINDER_DATA_DIR') or ROOT) / 'searches.sqlite3'
 AIRPORTS_PATH = ROOT / 'airports.json'
 TIMEZONES_PATH = ROOT / 'airport_timezones.json'
 

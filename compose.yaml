@@ -1,0 +1,12 @@
+services:
+  web:
+    build: .
+    ports:
+      - "${FLIGHT_FINDER_HOST:-127.0.0.1}:${FLIGHT_FINDER_PORT:-8011}:8010"
+    volumes:
+      - data:/data
+    restart: unless-stopped
+    stop_grace_period: 60s
+
+volumes:
+  data:

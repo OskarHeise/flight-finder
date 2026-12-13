@@ -1,0 +1,9 @@
+**
+!requirements.txt
+!app.py
+!flight_source.py
+!index.html
+!airports.json
+!airport_timezones.json
+!static/
+!static/**
