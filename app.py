@@ -463,13 +463,16 @@ def plan(p: dict, today: dt.date | None = None):
 
     origins = normalized['origins']
     destinations = normalized['destinations']
-    out_pairs = [(o, d) for o in origins for d in destinations if o != d]
-    if not out_pairs:
+    limit_msg = 'Ricerca troppo ampia: riduci aeroporti, date o notti (massimo 30.000 richieste pianificate)'
+    pair_count = len(origins) * len(destinations) - len(set(origins).intersection(destinations))
+    if not pair_count:
         raise ValueError('Partenza e destinazione devono essere differenti')
+    if pair_count * num_days > MAX_TASKS:
+        raise ValueError(limit_msg)
 
+    out_pairs = [(o, d) for o in origins for d in destinations if o != d]
     out_dates = [(start + dt.timedelta(days=n)).isoformat() for n in range(num_days)]
 
-    limit_msg = 'Ricerca troppo ampia: riduci aeroporti, date o notti (massimo 30.000 richieste pianificate)'
     tasks: set[tuple[str, str, str, str]] = set()
 
     def add_unique(task: tuple[str, str, str, str]) -> None:
@@ -481,8 +484,6 @@ def plan(p: dict, today: dt.date | None = None):
     day_spread = _spread_indices(num_days)
 
     if not roundtrip:
-        if len(out_pairs) * num_days > MAX_TASKS:
-            raise ValueError(limit_msg)
         ordered_ow: list[tuple[str, str, str, str]] = []
         for day_idx in day_spread:
             day = out_dates[day_idx]
@@ -497,13 +498,9 @@ def plan(p: dict, today: dt.date | None = None):
     if not split_only and len(out_pairs) * num_days * nights_count > MAX_TASKS:
         raise ValueError(limit_msg)
 
-    ret_pairs_set: set[tuple[str, str]] = set()
-    for o, d in out_pairs:
-        for ro in (destinations if openjaw else (d,)):
-            for rd in (origins if alternate else (o,)):
-                if ro != rd:
-                    ret_pairs_set.add((ro, rd))
-    ret_pairs = sorted(ret_pairs_set)
+    # Every valid return is the reverse of an outbound pair. Flexibility
+    # changes which fares can be combined, not which legs must be queried.
+    ret_pairs = sorted((d, o) for o, d in out_pairs)
     ret_dates = [
         (start + dt.timedelta(days=offset)).isoformat()
         for offset in range(low, (end - start).days + high + 1)
@@ -3428,7 +3425,7 @@ def estimate(p: dict):
 def _previous_search(parameters: dict, requested_id: str | None) -> str | None:
     """Compare with the selected snapshot, or the latest matching recent search."""
     def criteria(p):
-        return {k: v for k, v in p.items() if k not in ('refresh_prices', 'previous_search_id')}
+        return {k: v for k, v in p.items() if k not in ('refresh_prices', 'previous_search_id', 'route_labels')}
 
     if requested_id:
         try:
@@ -3547,6 +3544,8 @@ def airports():
                     'iata': r['iata_code'],
                     'name': r['name'],
                     'city': r['municipality'],
+                    'country': r['iso_country'],
+                    'region': r['iso_region'],
                     'lat': float(r['latitude_deg']),
                     'lon': float(r['longitude_deg']),
                 }

@@ -24,7 +24,9 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 Aprire http://localhost:8010. Sul telefono usare `http://IP-DEL-PC:8010` nella stessa rete domestica, con PC acceso. Il server ascolta sulla rete locale senza autenticazione: non esporlo direttamente a Internet.
 
 ## Come cercare
-Nei campi di partenza e destinazione, digitare una città, il nome di un aeroporto o il suo codice IATA e scegliere un suggerimento. Per aggiungere più aeroporti, separare i termini con una virgola. Si possono inserire direttamente anche i codici IATA.
+Nei campi di partenza e destinazione si possono inserire città, Paesi o codici IATA, separati da virgole. **Milano** include Malpensa (MXP), Linate (LIN) e Bergamo Orio al Serio (BGY). **Spagna** include tutti gli aeroporti spagnoli del catalogo. Con **Milano, VCE** si aggiunge Venezia Marco Polo. Ogni aeroporto viene contato una volta sola.
+
+Si può scrivere il nome completo oppure scegliere **Tutti gli aeroporti** dai suggerimenti. Per limitare la ricerca a un singolo scalo, selezionarlo dall’elenco o digitarne il codice IATA. Se il nome della città è ambiguo, scegliere la voce desiderata dall’elenco. Per le ricerche estese conviene controllare la stima delle richieste prima di avviare la ricerca.
 
 La mappa si apre in modalità **Esplora**. Per compilare un campo dalla mappa, scegliere Partenza o Destinazione e attivare **Cerchio** o **Poligono**. Con **Cerchio**, toccare la mappa per posizionare il centro e usare il cursore per regolare il raggio. Con **Poligono**, posizionare almeno tre vertici e scegliere **Chiudi area**. Ogni gruppo mantiene la propria area e i codici restano modificabili. Il catalogo locale OurAirports contiene aeroporti con servizio di linea dichiarato. I fusi orari IANA sono in `airport_timezones.json`.
 
@@ -51,7 +53,7 @@ Con **Riprendi** la ricerca automatica attende la fine della pausa, rispettando 
 
 Bagagli, extra e condizioni non specificati sono da verificare. Niente pagamenti o prenotazioni nell'app. Non vengono costruite coincidenze autonome su biglietti separati. I link aprono la ricerca corrispondente su Google Flights o KAYAK, dove prezzi e disponibilità vanno verificati.
 
-La mappa vettoriale usa confini, fiumi e città di [Natural Earth](https://www.naturalearthdata.com/), in pubblico dominio. La cartografia, Leaflet e il catalogo OurAirports sono serviti localmente. Bricolage Grotesque e DM Sans sono distribuiti con le licenze incluse in `static/fonts/`.
+La mappa vettoriale usa confini, fiumi e città di [Natural Earth](https://www.naturalearthdata.com/), in pubblico dominio. La cartografia, Leaflet e il catalogo [OurAirports](https://ourairports.com/data/) sono serviti localmente. Il catalogo usa i codici ISO del Paese e della regione di OurAirports. Le città servite e i raggruppamenti metropolitani integrano i dati di [AirportMiles](https://github.com/tine-current/airport-codes) (CC0) con nomi italiani e associazioni locali in `static/app.js`. Bricolage Grotesque e DM Sans sono distribuiti con le licenze incluse in `static/fonts/`.
 
 ## Architettura e prestazioni
 - **SQLite normalizzato e migrazione transazionale versionata** (`PRAGMA user_version = 2`): tabelle separate `searches` (metadati, revisione, contatore `http_requests`, codice/dettaglio blocco), `search_tasks` (coda indicizzata per stato `pending`/`done`/`superfluous`/`deferred`, esito e tentativi), `search_offers` (offerte indicizzate per ricerca/rotta/data con chiavi canoniche separate dai segmenti JSON), `cache`, `cache_meta` (provenienza della cache senza invalidare voci preesistenti) e `source_state` (pausa globale persistente della fonte anche dopo riavvio). Migrazione atomica da database legacy (`jobs`, `user_version = 0`) e da `user_version = 1`, preservando ID, parametri, cache, offerte e indici completati anche fuori ordine.

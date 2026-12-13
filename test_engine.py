@@ -90,6 +90,27 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(len(t), 3)
         self.assertEqual(p['origins'], ['VCE'])
 
+    def test_country_and_city_share_airports_without_duplicate_or_self_routes(self):
+        airports = app.airports()
+        self.assertTrue(all(len(row['country']) == 2 for row in airports))
+        italy = [row['iata'] for row in airports if row['country'] == 'IT']
+        milan = ['MXP', 'LIN', 'BGY']
+        pairs = {(o, d) for o in italy for d in milan if o != d}
+        expected = {(o, d, self.p['start'], '') for o, d in pairs}
+        expected.update((d, o, '2026-06-18', '') for o, d in pairs)
+        p = dict(self.p, origins=italy, destinations=milan, split_only=True)
+        for alternate in (False, True):
+            for openjaw in (False, True):
+                _, tasks = app.plan(dict(p, alternate=alternate, openjaw=openjaw))
+                self.assertCountEqual(tasks, expected)
+
+    def test_large_country_pair_respects_request_limit_in_fast_mode(self):
+        airports = app.airports()
+        usa = [row['iata'] for row in airports if row['country'] == 'US']
+        canada = [row['iata'] for row in airports if row['country'] == 'CA']
+        with self.assertRaisesRegex(ValueError, 'Ricerca troppo ampia'):
+            app.plan(dict(self.p, origins=usa, destinations=canada, split_only=True, alternate=True, openjaw=True))
+
     def test_oneway_no_returns(self):
         self.p['roundtrip'] = False
         self.assertEqual(len(app.plan(self.p)[1]), 1)

@@ -4,6 +4,8 @@ const ROUTE_FIELDS = ['origins', 'destinations'];
 const PAGE_SIZE = 5;
 const ESTIMATE_IDLE = 'Stima di richieste e tempi';
 const airportByCode = new Map();
+const placeByName = new Map();
+const placeIndex = [];
 const number = new Intl.NumberFormat('it-IT');
 const price = new Intl.NumberFormat('it-IT', { style: 'currency', currency: 'EUR' });
 const calendarDay = new Intl.DateTimeFormat('it-IT', { day: 'numeric', month: 'short', timeZone: 'UTC' });
@@ -107,14 +109,38 @@ function formError(e) {
   setText('formError', e?.message || '');
 }
 
+function resolveRoute(value) {
+  const codes = new Set();
+  const labels = [];
+  let hasPlace = false;
+  for (const token of value.split(',')) {
+    const code = token.trim().toUpperCase();
+    if (!code) continue;
+    const place = airportByCode.has(code) ? null : placeByName.get(searchable(token));
+    const members = place?.codes || [code];
+    if (members.every(iata => codes.has(iata))) continue;
+    if (place) hasPlace = true;
+    labels.push(place?.label || code);
+    for (const iata of members) codes.add(iata);
+  }
+  return { codes: [...codes], label: hasPlace ? labels.join(', ') : '' };
+}
+
 function routeCodes(id) {
-  return $(id).value.toUpperCase().split(',').map(code => code.trim()).filter(Boolean);
+  return resolveRoute($(id).value).codes;
 }
 
 function params() {
+  const routes = {};
+  const labels = {};
+  for (const id of ROUTE_FIELDS) {
+    const { codes, label } = resolveRoute($(id).value);
+    routes[id] = codes;
+    if (label) labels[id] = label;
+  }
+  if (Object.keys(labels).length) routes.route_labels = labels;
   return {
-    origins: routeCodes('origins'),
-    destinations: routeCodes('destinations'),
+    ...routes,
     start: $('start').value,
     end: $('end').value,
     min: roundtrip ? +$('min').value : null,
@@ -170,7 +196,7 @@ function invalidField(id, message) {
 function validateTrip(p, manual = false) {
   for (const [id, label] of [['origins', 'partenza'], ['destinations', 'destinazione']]) {
     if (!p[id].length || p[id].some(code => !/^[A-Z]{3}$/.test(code))) {
-      return invalidField(id, `Scegli un aeroporto di ${label} dai suggerimenti o inserisci il suo codice IATA.`);
+      return invalidField(id, `Per la ${label} scegli una città o un Paese dai suggerimenti, oppure inserisci un codice IATA.`);
     }
   }
   if (!p.origins.some(o => p.destinations.some(d => o !== d))) {
@@ -834,12 +860,30 @@ let historySeq = 0;
 let historyKey = '';
 
 function routeSummary(p) {
-  return p.origins.join(', ') + ' → ' + p.destinations.join(', ');
+  return ROUTE_FIELDS.map(id => p.route_labels?.[id] || p[id].join(', ')).join(' → ');
+}
+
+function restoreRoute(id, codes, label) {
+  // Use the original airports if the catalog has changed since this search.
+  const sameCodes = typeof label === 'string' && resolveRoute(label).codes.join(', ') === codes;
+  $(id).value = sameCodes ? label : codes;
 }
 
 function loadCriteria(p) {
   for (const id of ROUTE_FIELDS) {
-    if (Array.isArray(p[id])) $(id).value = p[id].join(', ');
+    if (Array.isArray(p[id])) {
+      const label = p.route_labels?.[id];
+      const codes = p[id].join(', ');
+      restoreRoute(id, codes, label);
+      if (label && !airportByCode.size) {
+        catalogReady.then(() => {
+          if ($(id).value === codes) {
+            restoreRoute(id, codes, label);
+            updateRoutePreview(id);
+          }
+        });
+      }
+    }
     airportFields[id].close();
     updateRoutePreview(id);
   }
@@ -893,52 +937,183 @@ async function history() {
   }
 }
 
+const searchable = value => String(value ?? '').normalize('NFD')
+  .replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+// A city's airports can be in several municipalities. Keep the local names
+// searchable as well, so "Bergamo" still selects BGY alone.
+const metroAreas = [
+  ['Milano', 'MXP LIN BGY', 'Milan', 'MIL'],
+  ['Roma', 'FCO CIA', 'Rome', 'ROM'],
+  ['Venezia', 'VCE TSF', 'Venice'],
+  ['Londra', 'LHR LGW STN LTN LCY SEN', 'London', 'LON'],
+  ['Parigi', 'CDG ORY BVA', 'Paris', 'PAR'],
+  ['Bruxelles', 'BRU CRL', 'Brussels'],
+  ['Oslo', 'OSL TRF'],
+  ['Copenaghen', 'CPH RKE', 'Copenhagen', 'København'],
+  ['Francoforte', 'FRA HHN', 'Frankfurt', 'Frankfurt am Main'],
+  ['Varsavia', 'WAW WMI', 'Warsaw', 'Warszawa'],
+  ['Stoccolma', 'ARN BMA NYO VST', 'Stockholm', 'STO'],
+  ['Bucarest', 'OTP BBU', 'Bucharest', 'BUH'],
+  ['Mosca', 'SVO DME VKO ZIA', 'Moscow', 'MOW'],
+  ['Reykjavík', 'KEF RKV', 'REK'],
+  ['New York', 'JFK LGA EWR', 'New York City', 'Nuova York', 'NYC'],
+  ['Washington', 'IAD DCA BWI', 'Washington DC', 'WAS'],
+  ['Chicago', 'ORD MDW', 'CHI'],
+  ['Houston', 'IAH HOU'],
+  ['Dallas', 'DFW DAL'],
+  ['Cincinnati', 'CVG LUK'],
+  ['Città del Messico', 'MEX NLU', 'Mexico City'],
+  ['Toronto', 'YYZ YTZ', 'YTO'],
+  ['Montréal', 'YUL YMX', 'YMQ'],
+  ['Buenos Aires', 'EZE AEP', 'BUE'],
+  ['San Paolo', 'GRU CGH VCP', 'São Paulo', 'SAO'],
+  ['Rio de Janeiro', 'GIG SDU', 'RIO'],
+  ['Tokyo', 'HND NRT', 'TYO'],
+  ['Osaka', 'KIX ITM UKB', 'OSA'],
+  ['Sapporo', 'CTS OKD', 'SPK'],
+  ['Pechino', 'PEK PKX', 'Beijing', 'BJS'],
+  ['Shanghai', 'PVG SHA'],
+  ['Chengdu', 'CTU TFU'],
+  ['Seul', 'ICN GMP', 'Seoul', 'SEL'],
+  ['Giacarta', 'CGK HLP', 'Jakarta', 'JKT'],
+  ['Istanbul', 'IST SAW'],
+  ['Bangkok', 'BKK DMK'],
+  ['Dubai', 'DXB DWC'],
+  ['Taipei', 'TPE TSA'],
+  ['Kuala Lumpur', 'KUL SZB'],
+];
+
 const airportAliases = {
-  BRU: 'Bruxelles', BUD: 'Budapest', BVA: 'Parigi', CDG: 'Parigi', CPH: 'Copenaghen',
-  FCO: 'Roma', LCY: 'Londra', LGW: 'Londra', LHR: 'Londra',
-  LIS: 'Lisbona', LIN: 'Milano', LTN: 'Londra', MRS: 'Marsiglia', MUC: 'Monaco di Baviera',
-  MXP: 'Milano', BGY: 'Milano Orio al Serio', NCE: 'Nizza', ORY: 'Parigi',
-  CIA: 'Roma', STN: 'Londra', SEN: 'Londra', VIE: 'Vienna', WAW: 'Varsavia', ZRH: 'Zurigo',
-  CGN: 'Colonia', DUB: 'Dublino', GVA: 'Ginevra', HEL: 'Helsinki', PRG: 'Praga', TIA: 'Tirana',
-  ATH: 'Atene', FLR: 'Firenze', JFK: 'Nuova York', EWR: 'New York', BCN: 'Barcellona',
-  VCE: 'Venezia', TSF: 'Treviso',
+  BGY: 'Bergamo', TRN: 'Torino', CUF: 'Cuneo', AOI: 'Ancona', VRN: 'Verona', CRV: 'Crotone',
+  VBS: 'Brescia', TSF: 'Treviso', VCE: 'Venezia', FLR: 'Firenze', BCN: 'Barcellona',
+  BUD: 'Budapest', LIS: 'Lisbona', MRS: 'Marsiglia', MUC: 'Monaco di Baviera',
+  NCE: 'Nizza', VIE: 'Vienna', ZRH: 'Zurigo', CGN: 'Colonia', DUB: 'Dublino', GVA: 'Ginevra',
+  HEL: 'Helsinki', PRG: 'Praga', TIA: 'Tirana', ATH: 'Atene', BER: 'Berlino', HAM: 'Amburgo',
+  STR: 'Stoccarda', NUE: 'Norimberga', SVQ: 'Siviglia', EDI: 'Edimburgo', LYS: 'Lione',
+  KRK: 'Cracovia', WRO: 'Breslavia', GDN: 'Danzica', BEG: 'Belgrado', ZAG: 'Zagabria',
+  SPU: 'Spalato', LJU: 'Lubiana', BSL: 'Basilea', OPO: 'Porto', DPS: 'Bali',
 };
+
+const countryAliases = {
+  GB: ['UK', 'Gran Bretagna'], US: ['USA', 'Stati Uniti d’America'],
+  NL: ['Olanda'], CZ: ['Repubblica Ceca'], AE: ['Emirati Arabi'], TR: ['Turkey'],
+};
+
+function indexAirports(rows) {
+  const italian = new Intl.DisplayNames('it', { type: 'region' });
+  const english = new Intl.DisplayNames('en', { type: 'region' });
+  const countries = new Map();
+  const cities = new Map();
+  const namesByCode = new Map();
+
+  function addPlace(kind, label, codes, aliases = []) {
+    const names = [label, ...aliases].map(searchable).filter(Boolean);
+    const place = { kind, label, codes, names };
+    for (const name of names) {
+      if (!placeByName.has(name)) placeByName.set(name, place);
+    }
+    if (kind === 'Paese' || codes.length > 1) placeIndex.push(place);
+    if (kind === 'Città') {
+      for (const code of codes) namesByCode.get(code).push(...names);
+    }
+  }
+
+  for (const airport of rows) {
+    const { iata, country, region, city, served_city } = airport;
+    airportByCode.set(iata, airport);
+    namesByCode.set(iata, []);
+    if (country) {
+      if (!countries.has(country)) countries.set(country, []);
+      countries.get(country).push(iata);
+    }
+    for (const label of [airportAliases[iata], served_city, city?.split(/[(,]/)[0].trim()]) {
+      const key = searchable(label);
+      if (!key) continue;
+      if (!cities.has(key)) cities.set(key, { label, regions: new Map() });
+      const { regions } = cities.get(key);
+      const area = ['US', 'CA', 'CN', 'GL'].includes(country) ? region || country : country;
+      if (!regions.has(area)) regions.set(area, new Set());
+      regions.get(area).add(iata);
+    }
+  }
+  for (const [country, codes] of countries) {
+    addPlace('Paese', italian.of(country), codes, [english.of(country), ...(countryAliases[country] || [])]);
+  }
+  for (const [label, members, ...aliases] of metroAreas) {
+    const codes = members.split(' ').filter(code => airportByCode.has(code));
+    if (!codes.length) continue;
+    addPlace('Città', label, codes, aliases);
+    for (const code of codes) airportAliases[code] ??= label;
+  }
+  for (const [key, { label, regions }] of cities) {
+    if (placeByName.has(key)) continue;
+    // Homonyms in different regions must be selected explicitly.
+    for (const [region, members] of regions) {
+      const codes = [...members];
+      const name = regions.size === 1 ? label : `${label} (${region})`;
+      addPlace('Città', name, codes);
+    }
+  }
+  airportIndex = rows.map(airport => {
+    const names = [...namesByCode.get(airport.iata), searchable(airport.city)];
+    const name = searchable(airport.name);
+    const terms = [...names, name].join(' ').split(' ');
+    return { airport, code: airport.iata.toLowerCase(), names, name, terms };
+  });
+}
+
+function airportCount(codes) {
+  return `${number.format(codes.length)} ${codes.length === 1 ? 'aeroporto' : 'aeroporti'}`;
+}
 
 function updateRoutePreview(id) {
   const preview = $(id + 'Cities');
-  const cities = [...new Set(routeCodes(id).map(code => {
+  const { codes, label } = resolveRoute($(id).value);
+  if (label) {
+    const selected = codes.filter(code => airportByCode.has(code));
+    preview.hidden = false;
+    preview.textContent = airportCount(selected) + (selected.length <= 6 ? ' · ' + selected.join(', ') : '');
+    preview.title = selected.join(', ');
+    return;
+  }
+  const cities = codes.map(code => {
     const airport = airportByCode.get(code);
-    return airportAliases[code] || airport?.city || airport?.name;
-  }).filter(Boolean))];
-  const label = cities.join(', ');
-  preview.hidden = !label;
-  preview.textContent = preview.title = label;
+    return airportAliases[code] || airport?.served_city || airport?.city || airport?.name;
+  }).filter(Boolean);
+  const text = [...new Set(cities)].join(', ');
+  preview.hidden = !text;
+  preview.textContent = preview.title = text;
 }
-
-const searchable = value => String(value ?? '').normalize('NFD')
-  .replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
 function airportMatches(query, excluded) {
   const key = searchable(query);
   if (!key) return [];
   const words = key.split(' ');
-  return airportIndex
-    .filter(({ airport }) => !excluded.has(airport.iata))
-    .map(entry => {
-      const { code, city, alias, name, terms, airport } = entry;
-      let rank = -1;
-      if (code === key) rank = 0;
-      else if (city === key || alias === key) rank = 1;
-      else if (code.startsWith(key)) rank = 2;
-      else if (city.startsWith(key) || alias.startsWith(key)) rank = 3;
-      else if (name.startsWith(key)) rank = 4;
-      else if (words.every(word => terms.some(term => term.startsWith(word)))) rank = 5;
-      return { airport, rank };
-    })
-    .filter(entry => entry.rank >= 0)
-    .sort((a, b) => a.rank - b.rank)
-    .slice(0, 7)
-    .map(({ airport }) => airport);
+  const matches = [];
+  for (const place of placeIndex) {
+    if (!place.names.some(name => name.startsWith(key)) || place.codes.every(code => excluded.has(code))) continue;
+    matches.push({ ...place, rank: place.names.includes(key) ? 0 : 2 });
+  }
+  for (const { airport, code, names, name, terms } of airportIndex) {
+    if (excluded.has(airport.iata)) continue;
+    let rank;
+    if (code === key || names.includes(key)) rank = 1;
+    else if (code.startsWith(key)) rank = 3;
+    else if (names.some(value => value.startsWith(key))) rank = 4;
+    else if (name.startsWith(key)) rank = 5;
+    else if (words.every(word => terms.some(term => term.startsWith(word)))) rank = 6;
+    else continue;
+    matches.push({ airport, label: airport.iata, rank });
+  }
+  return matches.sort((a, b) => a.rank - b.rank).slice(0, 7);
+}
+
+function suggestionHtml({ airport, kind, codes, label }) {
+  const title = airport ? airport.city || airport.name : label;
+  const detail = airport ? airport.name : `Tutti gli aeroporti (${codes.length})`;
+  return `<span class="airport-code">${esc(kind || label)}</span>
+    <span class="airport-description"><strong>${esc(title)}</strong><small>${esc(detail)}</small></span>`;
 }
 
 function bindAirportField(id) {
@@ -963,11 +1138,11 @@ function bindAirportField(id) {
     input.removeAttribute('aria-activedescendant');
   }
 
-  function choose(airport) {
+  function choose(match) {
     const { start, end } = token();
     const prefix = input.value.slice(0, start);
     const suffix = input.value.slice(end);
-    input.value = [...new Set((prefix + airport.iata + suffix).split(',')
+    input.value = [...new Set((prefix + match.label + suffix).split(',')
       .map(value => value.trim()).filter(Boolean))].join(', ');
     close();
     criteriaChanged();
@@ -986,22 +1161,21 @@ function bindAirportField(id) {
   function show() {
     const { start, end } = token();
     const query = input.value.slice(start, end).trim();
-    if (airportByCode.has(query.toUpperCase())) return close();
-    const others = (input.value.slice(0, start) + ',' + input.value.slice(end)).split(',');
-    matches = airportMatches(query, new Set(others.map(code => code.trim().toUpperCase())));
+    if (airportByCode.has(query.toUpperCase()) && !placeByName.has(searchable(query))) return close();
+    const others = resolveRoute(input.value.slice(0, start) + ',' + input.value.slice(end));
+    matches = airportMatches(query, new Set(others.codes));
     if (!matches.length) return close();
 
     active = -1;
     input.removeAttribute('aria-activedescendant');
-    list.replaceChildren(...matches.map((airport, index) => {
+    list.replaceChildren(...matches.map((match, index) => {
       const option = document.createElement('li');
       option.id = id + '-option-' + index;
       option.setAttribute('role', 'option');
       option.setAttribute('aria-selected', 'false');
-      option.innerHTML = `<span class="airport-code">${esc(airport.iata)}</span>
-        <span class="airport-description"><strong>${esc(airport.city || airport.name)}</strong><small>${esc(airport.name)}</small></span>`;
+      option.innerHTML = suggestionHtml(match);
       option.onmousedown = e => e.preventDefault();
-      option.onclick = () => choose(airport);
+      option.onclick = () => choose(match);
       return option;
     }));
     list.hidden = false;
@@ -1060,15 +1234,9 @@ if (window.L && typeof createAirportMap === 'function') {
   $('mapHint').textContent = 'Puoi scegliere gli aeroporti nei campi di ricerca.';
 }
 
-api('airports')
+const catalogReady = api('airports')
   .then(rows => {
-    for (const airport of rows) airportByCode.set(airport.iata, airport);
-    airportIndex = rows.map(airport => {
-      const city = searchable(airport.city);
-      const alias = searchable(airportAliases[airport.iata]);
-      const name = searchable(airport.name);
-      return { airport, code: airport.iata.toLowerCase(), city, alias, name, terms: `${city} ${alias} ${name}`.split(' ') };
-    });
+    indexAirports(rows);
     const count = new Intl.NumberFormat('it-IT', { useGrouping: 'always' }).format(rows.length);
     $('catalog').textContent = count + ' aeroporti nel catalogo';
     ROUTE_FIELDS.forEach(updateRoutePreview);

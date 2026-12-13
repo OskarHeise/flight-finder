@@ -120,25 +120,25 @@
         <div class="route-fields">
           <div class="route-field">
             <label for="origins"><svg class="icon" aria-hidden="true"><use href="#i-takeoff"/></svg>Partenza</label>
-            <input id="origins" value="VCE, TSF" placeholder="Città o codice"
+            <input id="origins" value="VCE, TSF" placeholder="Città, Paese o IATA"
                    role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="originsSuggestions"
                    aria-describedby="airportHelp" autocomplete="off" spellcheck="false" required>
             <span id="originsCities" class="route-cities" hidden></span>
-            <ul id="originsSuggestions" class="airport-suggestions" role="listbox" aria-label="Aeroporti di partenza" hidden></ul>
+            <ul id="originsSuggestions" class="airport-suggestions" role="listbox" aria-label="Luoghi di partenza" hidden></ul>
           </div>
           <button type="button" id="swap" class="swap" aria-label="Scambia partenza e destinazione" title="Scambia aeroporti">
             <svg class="icon" aria-hidden="true"><use href="#i-swap"/></svg>
           </button>
           <div class="route-field">
             <label for="destinations"><svg class="icon" aria-hidden="true"><use href="#i-land"/></svg>Destinazione</label>
-            <input id="destinations" value="BCN" placeholder="Città o codice"
+            <input id="destinations" value="BCN" placeholder="Città, Paese o IATA"
                    role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="destinationsSuggestions"
                    aria-describedby="airportHelp" autocomplete="off" spellcheck="false" required>
             <span id="destinationsCities" class="route-cities" hidden></span>
-            <ul id="destinationsSuggestions" class="airport-suggestions" role="listbox" aria-label="Aeroporti di destinazione" hidden></ul>
+            <ul id="destinationsSuggestions" class="airport-suggestions" role="listbox" aria-label="Luoghi di destinazione" hidden></ul>
           </div>
         </div>
-        <p id="airportHelp" class="field-help"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>Separa più aeroporti con una virgola.</p>
+        <p id="airportHelp" class="field-help"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>Inserisci città, Paesi o codici IATA. Separa più luoghi con una virgola.</p>
 
         <div class="date-presets">
           <span>Date di partenza</span>

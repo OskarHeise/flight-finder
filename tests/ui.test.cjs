@@ -159,6 +159,86 @@ test('invalid airport text prevents a search and moves focus to the field', asyn
   assert.equal(requests.some(([, method]) => method === 'POST'), false);
 });
 
+const catalog = JSON.parse(fs.readFileSync('airports.json', 'utf8'));
+
+async function setupPlaces() {
+  const requests = [];
+  const ui = setup(async (url, options) => {
+    let body = [];
+    if (url === '/api/airports') body = catalog;
+    if (options?.method === 'POST') {
+      requests.push([url, JSON.parse(options.body)]);
+      body = url === '/api/estimate' ? { tasks: 42, cached: 0, minimum_seconds: 24 } : { id: 'places' };
+    }
+    if (url.startsWith('/api/searches/')) {
+      body = { id: 'places', parameters: requests.at(-1)[1], status: 'complete',
+        done: 42, total_tasks: 42, total_results: 0, results: [], best_price: null };
+    }
+    return { ok: true, status: 200, json: async () => body };
+  });
+  await vm.runInContext('catalogReady', ui.context);
+  return { ...ui, requests };
+}
+
+test('Milan offers all three airports first and still allows individual selection', async () => {
+  const { elements: e, context } = await setupPlaces();
+  const input = e.get('origins');
+  const menu = e.get('originsSuggestions');
+  input.value = 'milanO';
+  input.oninput();
+  assert.match(menu.children[0].innerHTML, /Città.*Milano.*Tutti gli aeroporti/s);
+  input.onkeydown({ key: 'Enter', preventDefault() {} });
+  assert.equal(input.value, 'Milano');
+  assert.deepEqual([...context.routeCodes('origins')], ['MXP', 'LIN', 'BGY']);
+  assert.match(e.get('originsCities').textContent, /3 aeroporti.*MXP, LIN, BGY/);
+  input.oninput();
+  menu.children.find(item => item.innerHTML.includes('>LIN<')).onclick();
+  assert.equal(input.value, 'LIN');
+  assert.deepEqual([...context.routeCodes('origins')], ['LIN']);
+  assert.deepEqual([...context.resolveRoute('Bergamo').codes], ['BGY']);
+});
+
+test('countries, cities and IATA codes expand once for estimates, searches and saved routes', async () => {
+  const { elements: e, context, requests } = await setupPlaces();
+  const italy = catalog.filter(row => row.country === 'IT').map(row => row.iata);
+  assert(italy.length > 30 && italy.includes('FCO') && italy.includes('BGY'));
+  e.get('origins').value = 'Itali';
+  e.get('origins').oninput();
+  const first = e.get('originsSuggestions').children[0];
+  assert.match(first.innerHTML, /Paese.*Italia/s);
+  first.onclick();
+  assert.equal(e.get('origins').value, 'Italia');
+  assert.equal(e.get('originsCities').textContent, italy.length + ' aeroporti');
+  e.get('destinations').value = 'londra, LHR, MAD';
+  e.get('swap').onclick();
+  await e.get('searchForm').onsubmit({ preventDefault() {} });
+  assert.deepEqual(requests.map(([url]) => url), ['/api/estimate', '/api/searches']);
+  const p = requests[0][1];
+  assert.deepEqual(requests[1][1], p);
+  assert.deepEqual(p.origins, ['LHR', 'LGW', 'STN', 'LTN', 'LCY', 'SEN', 'MAD']);
+  assert.deepEqual(p.destinations, italy);
+  assert.equal(context.routeSummary(p), 'Londra, MAD → Italia');
+  context.loadCriteria(p);
+  assert.equal(e.get('destinations').value, 'Italia');
+  context.loadCriteria({ ...p, destinations: ['FCO'] });
+  assert.equal(e.get('destinations').value, 'FCO');
+});
+
+test('exact names work without choosing a suggestion and keep homonymous cities separate', async () => {
+  const { elements: e, context } = await setupPlaces();
+  const codes = value => [...context.resolveRoute(value).codes];
+  assert.deepEqual(codes('milano, MXP, roma'), ['MXP', 'LIN', 'BGY', 'FCO', 'CIA']);
+  assert.deepEqual(codes('Tenerife').sort(), ['TFN', 'TFS']);
+  assert.deepEqual(codes('MALAGA'), ['AGP']);
+  assert.deepEqual(codes('Spagna'), catalog.filter(row => row.country === 'ES').map(row => row.iata));
+  assert(!codes('London').includes('YXU'));
+  e.get('destinations').value = 'Portland';
+  assert.equal(context.validateTrip(context.params()), false);
+  e.get('destinations').value = 'Milano, lin';
+  e.get('destinations').oninput();
+  assert.equal(e.get('destinationsSuggestions').hidden, true);
+});
+
 test('polygon selection includes its boundary and excludes points in a concave cutout', () => {
   const context = vm.createContext({});
   vm.runInContext(mapJs, context);
