@@ -1,4 +1,3 @@
-const MAP_COLORS = { origins: '#1661ed', destinations: '#e65e1b' };
 const DEFAULT_RADIUS = 150;
 
 function nearestLongitude(longitude, reference) {
@@ -34,11 +33,11 @@ async function loadBasemap(map, visibleAirports, routePoints) {
   const renderer = L.canvas({ pane: 'geography', padding: 0.3 });
   L.geoJSON(data.land, {
     renderer, interactive: false, smoothFactor: 0.9,
-    style: { color: '#b7c8ce', opacity: 0.9, weight: 1, fillColor: '#f9faf3', fillOpacity: 1 },
+    style: { color: '#b8cce1', opacity: 0.9, weight: 1, fillColor: '#fff', fillOpacity: 1 },
   }).addTo(map);
   L.geoJSON(data.rivers, {
     renderer, interactive: false,
-    style: { color: '#add7f7', weight: 1, opacity: 0.85 },
+    style: { color: '#9ddaff', weight: 1, opacity: 0.85 },
   }).addTo(map);
 
   const labelPane = map.createPane('mapLabels');
@@ -92,10 +91,18 @@ async function loadBasemap(map, visibleAirports, routePoints) {
 
 function createAirportMap({ airports, getCodes, setCodes }) {
   const el = id => document.getElementById(id);
-  const sides = Object.keys(MAP_COLORS);
+  const styles = getComputedStyle(el('map'));
+  const colors = {
+    origins: styles.getPropertyValue('--origin').trim(),
+    destinations: styles.getPropertyValue('--destination').trim(),
+  };
+  const sides = Object.keys(colors);
+  const browseHint = window.matchMedia('(pointer: coarse)').matches
+    ? 'Usa due dita per lo zoom. Disegna un’area per scegliere gli aeroporti.'
+    : el('mapHint').textContent;
   const width = el('map').clientWidth;
   const map = L.map('map', {
-    zoomControl: false, scrollWheelZoom: false, doubleClickZoom: false, minZoom: 2, maxZoom: 12, zoomSnap: 0.5,
+    zoomControl: false, scrollWheelZoom: true, doubleClickZoom: false, minZoom: 2, maxZoom: 12, zoomSnap: 0.5,
     maxBounds: [[-85, -180], [85, 180]],
   }).setView([44.8, 7.7], width < 300 ? 4 : width < 500 ? 4.5 : 5);
   map.attributionControl.setPrefix(false);
@@ -154,7 +161,7 @@ function createAirportMap({ airports, getCodes, setCodes }) {
             const line = path.map(({ lat, lng }) => L.latLng(lat, lng + offset));
             routePoints.push(...line);
             L.polyline(line, {
-              color: MAP_COLORS.origins, opacity: 0.88, weight: 2.4, dashArray: '5 7', interactive: false,
+              color: '#101217', opacity: 0.85, weight: 2.4, dashArray: '5 7', interactive: false,
             }).addTo(routeLayers);
             const middle = line[Math.floor(line.length / 2)];
             const point = map.project(middle);
@@ -174,7 +181,7 @@ function createAirportMap({ airports, getCodes, setCodes }) {
 
     for (const [id, rows] of [['origins', origins], ['destinations', destinations]]) {
       for (const airport of rows) {
-        const color = MAP_COLORS[id];
+        const color = colors[id];
         const point = [airport.lat, airport.lon];
         L.circleMarker(point, {
           radius: showCodes ? 9 : 6, color, weight: 1, opacity: 0.35,
@@ -218,7 +225,7 @@ function createAirportMap({ airports, getCodes, setCodes }) {
     const layers = L.layerGroup().addTo(map);
     areaLayers[id] = layers;
     const style = {
-      color: MAP_COLORS[id], weight: 2, fillOpacity: 0.14, dashArray: '6 5', interactive: false,
+      color: colors[id], weight: 2, fillOpacity: 0.14, dashArray: '6 5', interactive: false,
     };
     if (area.type === 'polygon') {
       L.polygon(area.vertices, style).addTo(layers).bringToBack();
@@ -271,7 +278,7 @@ function createAirportMap({ airports, getCodes, setCodes }) {
   function renderDraft() {
     draftLayer.clearLayers();
     previewLine = null;
-    const color = MAP_COLORS[side()];
+    const color = colors[side()];
     if (vertices.length > 1) {
       L.polyline(vertices, { color, weight: 2, interactive: false }).addTo(draftLayer);
     }
@@ -303,7 +310,7 @@ function createAirportMap({ airports, getCodes, setCodes }) {
       ? 'Tocca la mappa o premi Invio per posizionare il cerchio. Trascina il centro per spostarlo.'
       : mode === 'polygon'
         ? 'Aggiungi almeno tre vertici sulla mappa, poi scegli Chiudi area.'
-        : 'Usa Cerchio o Poligono per selezionare gli aeroporti di un’area.';
+        : browseHint;
     if (airports.size) {
       const count = area?.codes.length;
       const label = count == null
@@ -341,7 +348,7 @@ function createAirportMap({ airports, getCodes, setCodes }) {
     const path = [vertices.at(-1), pointer];
     if (previewLine) previewLine.setLatLngs(path);
     else previewLine = L.polyline(path, {
-      color: MAP_COLORS[side()], weight: 1, dashArray: '4 5', interactive: false,
+      color: colors[side()], weight: 1, dashArray: '4 5', interactive: false,
     }).addTo(draftLayer);
   });
   el('map').addEventListener('keydown', event => {

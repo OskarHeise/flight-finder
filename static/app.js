@@ -193,7 +193,7 @@ function invalidField(id, message) {
   return false;
 }
 
-function validateTrip(p, manual = false) {
+function validateTrip(p) {
   for (const [id, label] of [['origins', 'partenza'], ['destinations', 'destinazione']]) {
     if (!p[id].length || p[id].some(code => !/^[A-Z]{3}$/.test(code))) {
       return invalidField(id, `Per la ${label} scegli una città o un Paese dai suggerimenti, oppure inserisci un codice IATA.`);
@@ -203,9 +203,9 @@ function validateTrip(p, manual = false) {
     return invalidField('destinations', 'Scegli aeroporti di partenza e destinazione diversi.');
   }
   const currentDay = iso(new Date());
-  if (!p.start || (!manual && p.start < currentDay)) return invalidField('start', 'Scegli una data di partenza da oggi in poi.');
-  if (!p.end || p.end < p.start || p.end < currentDay) return invalidField('end', 'Scegli una data finale uguale o successiva alla partenza e a oggi.');
-  if (!manual && Date.parse(p.end) - Date.parse(p.start) >= 366 * 86400000) {
+  if (!p.start || p.start < currentDay) return invalidField('start', 'Scegli una data di partenza da oggi in poi.');
+  if (!p.end || p.end < p.start) return invalidField('end', 'Scegli una data finale uguale o successiva alla partenza e a oggi.');
+  if (Date.parse(p.end) - Date.parse(p.start) >= 366 * 86400000) {
     return invalidField('end', 'Riduci la finestra a un massimo di 366 giorni.');
   }
   if (p.roundtrip) {
@@ -214,7 +214,7 @@ function validateTrip(p, manual = false) {
     }
     if (p.min > p.max) return invalidField('max', 'Il massimo di notti deve essere almeno pari al minimo.');
   }
-  if (!manual && p.max_price != null && (!/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(p.max_price)
+  if (p.max_price != null && (!/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(p.max_price)
       || !Number.isFinite(Number(p.max_price)) || Number(p.max_price) <= 0)) {
     return invalidField('budget', 'Inserisci un budget in euro maggiore di zero con al massimo due decimali.');
   }
@@ -395,105 +395,6 @@ function emptyResults(title, description, edit = false) {
   </div>`;
 }
 
-let externalSearchId;
-let externalParameters;
-
-function updateExternalLinks() {
-  const p = externalParameters;
-  const origin = $('externalOrigin').value;
-  const destination = $('externalDestination').value;
-  const day = $('externalDate').value;
-  const nights = Number($('externalNights').value);
-  const links = $('externalLinks');
-  links.innerHTML = '';
-  setText('externalHint', '');
-  if (!p || origin === destination || !p.origins.includes(origin) || !p.destinations.includes(destination)
-      || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day < $('externalDate').min || day > p.end) {
-    setText('externalHint', 'Scegli aeroporti diversi e una data nella finestra di partenza.');
-    return;
-  }
-  let returning = '';
-  const backFrom = p.openjaw ? $('externalBackFrom').value : destination;
-  const backTo = p.alternate ? $('externalBackTo').value : origin;
-  if (p.roundtrip !== false) {
-    if (!Number.isInteger(nights) || nights < p.min || nights > p.max) {
-      setText('externalHint', `Scegli un soggiorno da ${p.min} a ${p.max} notti.`);
-      return;
-    }
-    if (backFrom === backTo || !p.destinations.includes(backFrom) || !p.origins.includes(backTo)) {
-      setText('externalHint', 'Scegli aeroporti di ritorno diversi.');
-      return;
-    }
-    returning = addDays(day, nights);
-  }
-  const link = (a, b, departure, back, label) => {
-    const dates = back ? `${departure}/${back}` : departure;
-    const href = `https://www.kayak.it/flights/${encodeURIComponent(a)}-${encodeURIComponent(b)}/${dates}/1adults?sort=price_a`;
-    return `<a href="${href}" target="_blank" rel="noopener noreferrer">${label} ${icon('external')}</a>`;
-  };
-  links.innerHTML = returning && (p.split_only || backFrom !== destination || backTo !== origin)
-    ? link(origin, destination, day, '', 'Apri andata') + link(backFrom, backTo, returning, '', 'Apri ritorno')
-    : link(origin, destination, day, returning, 'Apri ricerca');
-}
-
-function showExternalSearch(j) {
-  if (externalSearchId === null) return;
-  const p = j.parameters;
-  const panel = $('externalSearch');
-  panel.hidden = !p?.origins?.length || !p?.destinations?.length || !p.start || !p.end
-    || p.end < iso(new Date())
-    || (j.status !== 'blocked' && !(j.status === 'running' && j.source_wait_seconds > 0));
-  if (panel.hidden || externalSearchId === j.id) return;
-  externalSearchId = j.id;
-  fillExternalSearch(p);
-}
-
-function fillExternalSearch(p) {
-  externalParameters = p;
-  for (const [id, codes] of [
-    ['externalOrigin', p.origins], ['externalDestination', p.destinations],
-    ['externalBackFrom', p.destinations], ['externalBackTo', p.origins],
-  ]) {
-    $(id).innerHTML = codes.map(code => `<option value="${esc(code)}">${esc(code)}</option>`).join('');
-  }
-  $('externalOrigin').value = p.origins.find(o => p.destinations.some(d => d !== o));
-  $('externalDestination').value = p.destinations.find(d => d !== $('externalOrigin').value);
-  $('externalBackFrom').value = $('externalDestination').value;
-  $('externalBackTo').value = $('externalOrigin').value;
-  $('externalBackFromField').hidden = p.roundtrip === false || !p.openjaw;
-  $('externalBackToField').hidden = p.roundtrip === false || !p.alternate;
-  const firstDay = [p.start, iso(new Date())].sort().at(-1);
-  Object.assign($('externalDate'), { min: firstDay, max: p.end, value: firstDay });
-  $('externalStay').hidden = p.roundtrip === false;
-  Object.assign($('externalNights'), { min: p.min ?? 1, max: p.max ?? 1, value: p.min ?? 1 });
-  const panel = $('externalSearch');
-  panel.hidden = false;
-  panel.open = true;
-  updateExternalLinks();
-}
-
-$('searchExternal').onclick = () => {
-  const p = params();
-  clearFieldError();
-  if (!validateTrip(p, true)) return;
-  externalSearchId = null;
-  fillExternalSearch(p);
-  $('externalOrigin').focus({ preventScroll: true });
-  $('externalSearch').scrollIntoView({ block: 'center' });
-};
-
-for (const id of ['externalDate', 'externalNights', 'externalBackFrom', 'externalBackTo']) {
-  $(id).onchange = updateExternalLinks;
-}
-$('externalOrigin').onchange = () => {
-  $('externalBackTo').value = $('externalOrigin').value;
-  updateExternalLinks();
-};
-$('externalDestination').onchange = () => {
-  $('externalBackFrom').value = $('externalDestination').value;
-  updateExternalLinks();
-};
-
 let pollSeq = 0;
 let activePollKey = null;
 let lastStatus = null;
@@ -510,8 +411,6 @@ function selectJob(id) {
   job = id;
   storeJob(id);
   page = 1;
-  externalSearchId = undefined;
-  $('externalSearch').hidden = true;
   lastStatus = null;
   savedParameters = null;
   lastInFlight = 0;
@@ -689,7 +588,6 @@ function applyJobView(j, viewId, viewPage, viewDirect) {
   $('progress').max = j.total_tasks || 1;
   $('progress').value = j.done;
   syncActions(j.status);
-  showExternalSearch(j);
 
   updateResults(j, viewKey, viewDirect);
 

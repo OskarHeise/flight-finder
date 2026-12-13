@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 510 210" fill="none" stroke="#101217" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+  <defs>
+    <path id="spark" d="M0-15Q2-3 11 0Q2 3 0 15Q-2 3-11 0Q-2-3 0-15Z"/>
+    <pattern id="dots" patternUnits="userSpaceOnUse" width="6" height="6">
+      <path d="M1 1h.1M4 4h.1" stroke-width="1.6"/>
+    </pattern>
+    <g id="window">
+      <rect x="-7" y="-10" width="14" height="20" rx="7" fill="#e2f4ff" stroke-width="3.5"/>
+      <path d="M-3 1v-3q0-3 2-4" stroke="white" stroke-width="2.5"/>
+    </g>
+  </defs>
+  <path d="M6 156c47 2 100-39 85-65-12-20-42 6-19 33 24 29 79 28 137-3" stroke-width="3" stroke-dasharray="8 10"/>
+  <g stroke-width="3">
+    <use href="#spark" transform="translate(144 58)" fill="#75d2ff"/>
+    <use href="#spark" transform="translate(471 64) scale(.8)" fill="#75d2ff"/>
+    <use href="#spark" transform="translate(359 172) scale(.9)" fill="#1755e8"/>
+    <use href="#spark" transform="translate(178 158) scale(.55)" fill="#101217"/>
+    <use href="#spark" transform="translate(393 23) scale(.5)" fill="#101217"/>
+    <path fill="white" d="M426 169h68a12 12 0 0 0-14-17c-2-28-43-25-43 1-10-2-16 8-11 16Z"/>
+    <path d="M415 169h44m10 11h-29m-8 0h-4"/>
+  </g>
+  <g transform="rotate(-13 322 103)">
+    <path d="M130 94h50m-28 11h19m11 51h44m-27 11h12" stroke-width="3"/>
+    <!-- Far wing and fin -->
+    <path fill="#1755e8" d="M302 67 259 17q-4-7 6-7h23q7 0 13 5l66 49Z"/>
+    <path fill="url(#dots)" stroke="none" d="m285 19 54 46-37 3-43-51Z"/>
+    <path fill="#1755e8" d="m218 95-18-57q-2-6 5-6h17q5 0 9 5l38 43Z"/>
+    <path fill="#fff" d="m206 58 34-10 9 10-39 12Z" stroke-width="3"/>
+    <!-- Fuselage -->
+    <path fill="#75d2ff" d="M210 89q1-8 13-9l123-24q57-12 77 25c15 6 24 16 24 30 0 25-32 39-84 39-76 0-122-24-150-47q-6-5-3-14Z"/>
+    <path fill="url(#dots)" stroke="none" d="M215 102q129 61 227 21c-16 32-150 46-227-21Z"/>
+    <path d="m265 79 76-15q35-8 51-1" stroke="white" stroke-width="4"/>
+    <path fill="#fff" d="m238 94-46 12q-10 4 0 8l17 4q6 2 12-1l33-16"/>
+    <use href="#window" x="262" y="95"/>
+    <use href="#window" x="287" y="92"/>
+    <use href="#window" x="312" y="89"/>
+    <use href="#window" x="337" y="86"/>
+    <!-- Smile -->
+    <path d="M366 79q5-7 12-4m21-4q5-4 11 1" stroke-width="3"/>
+    <g fill="#101217" stroke="none">
+      <path d="M372 91c0-14 12-14 12 1s-11 15-12 4l5-3Z"/>
+      <path d="M403 88c0-14 12-13 12 1s-11 15-12 4l5-3Z"/>
+    </g>
+    <path d="M374 111q24 11 46-6-12 39-46 6Z" fill="#101217" stroke-width="3"/>
+    <path d="M389 121q6-7 18-3-6 8-18 3Z" fill="#75d2ff" stroke="none"/>
+    <path d="m371 114 4-6m42-5 6 4m-63-4-3 4m10-4-3 4" stroke-width="2.8"/>
+    <!-- Near wing -->
+    <path fill="#fff" d="M291 113q10-6 54-3 19 2 9 13l-88 46q-8 4-18 2l-26-6q-8-3 1-8Z"/>
+    <path fill="#1755e8" d="m246 142 44 14-24 13q-8 4-18 2l-26-6q-8-3 1-8Z"/>
+    <path d="m303 139 40-20" stroke-width="3"/>
+  </g>
+</svg>

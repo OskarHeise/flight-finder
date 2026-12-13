@@ -145,6 +145,23 @@ test('30-day shortcut sets an inclusive departure window', () => {
   assert.equal((new Date(e.get('end').value) - new Date(e.get('start').value)) / 86400000, 29);
 });
 
+test('trip validation rejects past departures, overly long windows and invalid budgets', () => {
+  const { context, elements } = setup();
+  const trip = context.params();
+  for (const [field, value] of [
+    ['start', context.addDays(trip.start, -1)],
+    ['end', context.addDays(trip.start, 366)],
+    ['budget', '12,345'],
+  ]) {
+    elements.get(field).value = value;
+    assert.equal(context.validateTrip(context.params()), false);
+    assert.equal(elements.get(field).attributes['aria-invalid'], 'true');
+    elements.get(field).value = trip[field] ?? '';
+    context.clearFieldError();
+  }
+  assert.equal(context.validateTrip({ ...trip, end: context.addDays(trip.start, 365) }), true);
+});
+
 test('invalid airport text prevents a search and moves focus to the field', async () => {
   const requests = [];
   const { elements: e } = setup(async (url, options) => {
@@ -724,32 +741,7 @@ test('source pause shows the wait and keeps saved progress available', async () 
   assert.equal(e.get('error').textContent, view.error);
   assert.match(e.get('results').innerHTML, /Avanzamento salvato/);
   assert.equal(e.get('resume').disabled, false);
-  assert.equal(e.get('externalSearch').hidden, false);
-  e.get('externalOrigin').value = 'TSF';
-  e.get('externalOrigin').onchange();
-  e.get('externalNights').value = '5';
-  e.get('externalNights').onchange();
-  departure.setDate(departure.getDate() + 5);
-  const returning = departure.toLocaleDateString('sv-SE');
-  assert.ok(e.get('externalLinks').innerHTML.includes(`https://www.kayak.it/flights/TSF-BCN/${start}/${returning}/1adults`));
-  e.get('externalBackFrom').value = 'GRO';
-  e.get('externalBackFrom').onchange();
-  assert.ok(e.get('externalLinks').innerHTML.includes(`https://www.kayak.it/flights/GRO-TSF/${returning}/1adults`));
-});
-
-test('KAYAK opens from the form without starting an automated search', () => {
-  const requests = [];
-  const { elements: e } = setup(async (url, options) => {
-    requests.push([url, options?.method]);
-    return { ok: true, status: 200, json: async () => [] };
-  });
-  e.get('one').onclick();
-  const day = e.get('start').value;
-  e.get('searchExternal').onclick();
-  assert.equal(e.get('externalSearch').hidden, false);
-  assert.equal(e.get('externalStay').hidden, true);
-  assert.ok(e.get('externalLinks').innerHTML.includes(`https://www.kayak.it/flights/VCE-BCN/${day}/1adults`));
-  assert.equal(requests.some(([, method]) => method === 'POST'), false);
+  assert.equal(e.get('refreshPrices').disabled, false);
 });
 
 test('fast split-only option hides on one-way, shows hint in estimate, and sends split_only', async () => {

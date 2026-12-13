@@ -24,9 +24,6 @@
     <symbol id="i-land" viewBox="0 0 24 24">
       <path d="M2 21h20M3 5l2 .5 1 4 5 1.4-1-8 2.5.7 3.5 8.6 4.5 1.3c2.5.7 1.7 4-.8 3.3L2 12Z"/>
     </symbol>
-    <symbol id="i-list" viewBox="0 0 24 24">
-      <path d="M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1"/>
-    </symbol>
     <symbol id="i-history" viewBox="0 0 24 24">
       <path d="M3 4v5h5M3.3 9A9 9 0 1 1 4 17m8-10v5l3 2"/>
     </symbol>
@@ -42,9 +39,6 @@
     <symbol id="i-pointer" viewBox="0 0 24 24">
       <path d="m4 3 16 8-7 2-2 7Z"/>
     </symbol>
-    <symbol id="i-search" viewBox="0 0 24 24">
-      <circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/>
-    </symbol>
     <symbol id="i-swap" viewBox="0 0 24 24">
       <path d="M5 8h14m-4-4 4 4-4 4M19 16H5m4-4-4 4 4 4"/>
     </symbol>
@@ -56,9 +50,6 @@
     </symbol>
     <symbol id="i-target" viewBox="0 0 24 24">
       <path d="M12 2v3m0 14v3M2 12h3m14 0h3"/><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/>
-    </symbol>
-    <symbol id="i-map" viewBox="0 0 24 24">
-      <path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3V6Zm6-3v15m6-12v15"/>
     </symbol>
     <symbol id="i-circle" viewBox="0 0 24 24">
       <circle cx="12" cy="12" r="8"/><path d="M12 12h.01"/>
@@ -78,12 +69,12 @@
     <div class="shell header-inner">
       <a class="brand" href="/" aria-label="Flight Finder, pagina iniziale">
         <img src="/static/images/flight.svg" width="40" height="40" alt="">
-        <span class="brand-name">Flight<span>Finder</span></span>
+        <span>Flight Finder</span>
       </a>
       <nav aria-label="Navigazione principale">
-        <a href="#ricerca"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>Ricerca</a>
-        <a href="#mappa"><svg class="icon" aria-hidden="true"><use href="#i-map"/></svg>Mappa</a>
-        <a href="#offerte"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg>Risultati</a>
+        <a href="#ricerca">Ricerca</a>
+        <a href="#mappa">Mappa</a>
+        <a href="#offerte">Risultati</a>
       </nav>
       <button id="historyToggle" class="secondary" type="button" popovertarget="historyPanel" aria-label="Ricerche recenti">
         <svg class="icon" aria-hidden="true"><use href="#i-history"/></svg> <span>Ricerche recenti</span>
@@ -97,19 +88,19 @@
   </header>
 
   <main>
-    <section class="hero" aria-labelledby="page-title">
-      <img src="/static/images/sky-flight.webp" alt="" fetchpriority="high">
-      <div class="shell hero-copy">
-        <h1 id="page-title">Dove vuoi volare?</h1>
-        <p>Confronta voli da più aeroporti e scegli le date più convenienti per te.</p>
+    <section class="shell hero" aria-labelledby="page-title">
+      <div class="hero-copy">
+        <h1 id="page-title">Dove vuoi <span>volare?</span></h1>
+        <p>Confronta più aeroporti e trova le date più convenienti.</p>
       </div>
+      <img src="/static/images/takeoff.svg" width="510" height="210" alt="" fetchpriority="high">
     </section>
 
     <noscript><p class="shell notice">Attiva JavaScript per cercare voli e usare la mappa.</p></noscript>
     <div class="shell workspace" id="ricerca" tabindex="-1">
       <form id="searchForm" class="panel search-panel" aria-labelledby="search-title" novalidate>
         <div class="panel-head">
-          <h2 id="search-title"><svg class="icon" aria-hidden="true"><use href="#i-plane"/></svg>Il tuo viaggio</h2>
+          <h2 id="search-title">Il tuo viaggio</h2>
           <span class="traveller"><svg class="icon" aria-hidden="true"><use href="#i-person"/></svg> 1 adulto · Economy</span>
         </div>
         <div class="segmented journey-types" role="group" aria-label="Tipo di viaggio">
@@ -138,7 +129,7 @@
             <ul id="destinationsSuggestions" class="airport-suggestions" role="listbox" aria-label="Luoghi di destinazione" hidden></ul>
           </div>
         </div>
-        <p id="airportHelp" class="field-help"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>Inserisci città, Paesi o codici IATA. Separa più luoghi con una virgola.</p>
+        <p id="airportHelp" class="field-help"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>Separa città, Paesi o codici IATA con una virgola.</p>
 
         <div class="date-presets">
           <span>Date di partenza</span>
@@ -190,16 +181,13 @@
         <p id="estimateText" role="status" hidden>Stima di richieste e tempi</p>
         <p id="formError" class="error" role="alert"></p>
         <button id="search" type="submit" class="primary search-submit">
-          <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span id="searchLabel">Trova voli</span>
-        </button>
-        <button id="searchExternal" type="button" class="text-btn kayak-button" aria-controls="externalSearch">
-          Confronta su KAYAK <svg class="icon" aria-hidden="true"><use href="#i-external"/></svg>
+          <span id="searchLabel">Trova voli</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>
         </button>
       </form>
 
       <section id="mappa" class="panel map-panel" aria-labelledby="map-title">
         <div class="panel-head">
-          <h2 id="map-title"><svg class="icon" aria-hidden="true"><use href="#i-map"/></svg>Mappa aeroporti</h2>
+          <h2 id="map-title">Mappa aeroporti</h2>
           <p id="catalog" role="status">Caricamento aeroporti…</p>
         </div>
         <div class="map-tools">
@@ -229,7 +217,7 @@
           <label id="radiusControl" class="radius-control" hidden>Raggio <input id="radius" type="range" min="25" max="1500" step="25" value="150"> <output id="radiusText" for="radius">150 km</output></label>
           <div class="map-settings">
             <svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>
-            <p id="mapHint">Usa Cerchio o Poligono per selezionare gli aeroporti di un’area.</p>
+            <p id="mapHint">Scorri per ingrandire o ridurre la mappa. Disegna un’area per scegliere gli aeroporti.</p>
             <button id="clearArea" type="button" class="text-btn" hidden disabled>Rimuovi area</button>
           </div>
         </div>
@@ -239,7 +227,7 @@
     <section id="offerte" class="shell panel results" aria-labelledby="results-title">
       <div class="results-head">
         <div>
-          <h2 id="results-title" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg>Risultati</h2>
+          <h2 id="results-title" tabindex="-1">Risultati</h2>
           <p id="resultsTrip" class="results-trip" hidden></p>
         </div>
         <span class="source">Prezzi da Google Flights</span>
@@ -268,19 +256,6 @@
       </div>
       <p id="error" class="error" role="alert"></p>
       <p id="coverage" class="notice" role="status"></p>
-      <details id="externalSearch" class="external-search" hidden>
-        <summary>Confronta su KAYAK</summary>
-        <div class="external-fields">
-          <label>Partenza <select id="externalOrigin"></select></label>
-          <label>Destinazione <select id="externalDestination"></select></label>
-          <label>Data di partenza <input id="externalDate" type="date" required></label>
-          <label id="externalStay">Notti <input id="externalNights" type="number" step="1" required></label>
-          <label id="externalBackFromField" hidden>Partenza del ritorno <select id="externalBackFrom"></select></label>
-          <label id="externalBackToField" hidden>Arrivo del ritorno <select id="externalBackTo"></select></label>
-        </div>
-        <div id="externalLinks" class="links"></div>
-        <p id="externalHint" class="field-help" role="status"></p>
-      </details>
       <div id="resultsToolbar" class="results-toolbar" hidden>
         <p id="resultsFilter">In ordine di prezzo</p>
         <label class="check" title="Esclude le quotazioni con ritorno ancora da scegliere"><input id="direct" type="checkbox"> Solo diretti verificati</label>
