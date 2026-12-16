@@ -419,3 +419,245 @@ class ResilienceTests(unittest.TestCase):
                 app.wake_worker()
                 thread.join(3)
                 self.assertFalse(thread.is_alive())
+
+    def test_missing_previous_search_id_does_not_404_completed_search(self):
+        first = app.create(dict(self.p, refresh_prices=True))['id']
+        app._complete_task(first, 0, [self.offer], False)
+        second = app.create(dict(self.p, refresh_prices=True, previous_search_id=first))['id']
+        app._complete_task(second, 0, [dict(self.offer, price=65.0)], False)
+        self.assertEqual(app.get(second)['previous_best_price'], 79.90)
+        with app.write_lock, app.db() as conn, app._tx(conn):
+            conn.execute('DELETE FROM searches WHERE id = ?', (first,))
+        view = app.get(second)
+        self.assertEqual(view['status'], 'complete')
+        self.assertEqual(view['best_price'], 65.0)
+        self.assertIsNone(view['previous_best_price'])
+
+    def test_search_view_rejects_invalid_page_before_long_poll(self):
+        job = app.create(self.p)
+        sid = job['id']
+
+        async def run():
+            t0 = time.monotonic()
+            with self.assertRaises(HTTPException) as exc:
+                await app.search_view(sid, page=0, since=job['revision'])
+            self.assertEqual(exc.exception.status_code, 400)
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertNotIn(sid, app._view_listeners)
+
+        asyncio.run(run())
+
+    def test_incomplete_page_pause_clears_stale_retry_after_and_status(self):
+        app._persist_source_pause(
+            0, recovery=False, code='rate_limit_429', reason='limit',
+            http_status=429, retry_after=120.0, pause_source='provider_retry_after',
+        )
+        sid = app.create(self.p)['id']
+        with patch.object(app, 'INCOMPLETE_PAGE_PAUSE', 5.0), patch.object(app, 'Client') as client:
+            client.return_value.get.return_value = SimpleNamespace(status_code=200, text='<title>Google Flights</title>')
+            # Abort before second attempt so we inspect the pause state right after first incomplete page.
+            with self.assertRaises(app.TaskAborted):
+                app._request_flights_result({}, lambda: client.return_value.get.call_count == 0, expected=self.task)
+        pause = app._current_source_pause()
+        self.assertEqual(pause['code'], 'incomplete_page')
+        self.assertEqual(pause['http_status'], 200)
+        self.assertIsNone(pause['retry_after'])
+        self.assertGreater(pause['remaining'], 0)
+        self.assertGreater(pause['updated_at'], 0)
+
+    def test_case_insensitive_retry_after_and_regional_consent_host(self):
+        sid_ra = app.create(self.p)['id']
+        with patch.object(app, 'Client') as client:
+            client.return_value.get.return_value = SimpleNamespace(
+                status_code=429, text='', headers={'RETRY-AFTER': '95'},
+            )
+            app.run_task(sid_ra, 0, self.task)
+        view_ra = app.get(sid_ra)
+        self.assertEqual(view_ra['status'], 'blocked')
+        self.assertEqual(view_ra['source_wait_source'], 'provider_retry_after')
+        self.assertGreaterEqual(view_ra['source_wait_seconds'], 90)
+
+        sid_consent = app.create(self.p)['id']
+        with patch.object(app, 'source_pause_until', 0.0), patch.object(app, 'Client') as client:
+            client.return_value.get.return_value = SimpleNamespace(
+                status_code=200, url='https://consent.google.it/ml?continue=https://www.google.com/travel/flights',
+                text='<title>Google Flights</title>',
+            )
+            app.run_task(sid_consent, 0, self.task)
+        view_c = app.get(sid_consent)
+        self.assertEqual((view_c['status'], view_c['block_code']), ('blocked', 'consent_required'))
+
+    def test_security_and_cache_headers_over_asgi(self):
+        async def fetch(path: str) -> tuple[int, dict[str, str], bytes]:
+            status = 0
+            resp_headers: dict[str, str] = {}
+            chunks: list[bytes] = []
+
+            sent_request = False
+            disconnect = asyncio.Event()
+
+            async def receive():
+                nonlocal sent_request
+                if not sent_request:
+                    sent_request = True
+                    return {'type': 'http.request', 'body': b'', 'more_body': False}
+                await disconnect.wait()
+                return {'type': 'http.disconnect'}
+
+            async def send(message):
+                nonlocal status
+                if message['type'] == 'http.response.start':
+                    status = message['status']
+                    resp_headers.update({k.decode('latin1').lower(): v.decode('latin1') for k, v in message['headers']})
+                elif message['type'] == 'http.response.body':
+                    chunks.append(message.get('body', b''))
+
+            scope = {
+                'type': 'http',
+                'asgi': {'version': '3.0'},
+                'http_version': '1.1',
+                'method': 'GET',
+                'scheme': 'http',
+                'path': path,
+                'raw_path': path.encode('ascii'),
+                'query_string': b'',
+                'headers': [(b'host', b'127.0.0.1:8010')],
+                'client': ('127.0.0.1', 12345),
+                'server': ('127.0.0.1', 8010),
+            }
+            await app.app(scope, receive, send)
+            return status, resp_headers, b''.join(chunks)
+
+        async def run():
+            for path in ('/', '/api/health', '/api/airports', '/static/style.css', '/static/world.json'):
+                status, headers, body = await fetch(path)
+                self.assertEqual(status, 200, f'Unexpected status for {path}')
+                self.assertEqual(headers.get('x-content-type-options'), 'nosniff')
+                self.assertEqual(headers.get('x-frame-options'), 'DENY')
+                self.assertEqual(headers.get('referrer-policy'), 'no-referrer')
+                self.assertIn('camera=()', headers.get('permissions-policy', ''))
+                if path == '/':
+                    self.assertIn("default-src 'self'", headers.get('content-security-policy', ''))
+                    self.assertIn("worker-src 'self'", headers.get('content-security-policy', ''))
+                elif path == '/api/health':
+                    self.assertEqual(headers.get('cache-control'), 'no-store')
+                    data = json.loads(body)
+                    self.assertIn(app._FAST_FLIGHTS_VERSION, data['source'])
+                elif path in ('/api/airports', '/static/world.json'):
+                    self.assertEqual(headers.get('cache-control'), 'public, max-age=3600')
+                elif path == '/static/style.css':
+                    self.assertEqual(headers.get('cache-control'), 'no-cache')
+
+        asyncio.run(run())
+
+    def test_airports_error_sanitized_and_missing_catalog_returns_404(self):
+        missing = app.DB.parent / 'missing-airports.json'
+        with patch.object(app, 'AIRPORTS_PATH', missing), \
+                patch.object(app.urllib.request, 'build_opener', side_effect=RuntimeError('secret-upstream-dns')), \
+                self.assertLogs(app.logger, 'WARNING'):
+            with self.assertRaises(HTTPException) as exc:
+                app.airports()
+            self.assertEqual(exc.exception.status_code, 503)
+            self.assertNotIn('secret-upstream-dns', exc.exception.detail)
+
+        req = Request({'type': 'http', 'headers': []})
+        with self.assertRaises(HTTPException) as exc:
+            app._catalog_response(req, missing)
+        self.assertEqual(exc.exception.status_code, 404)
+
+    def test_read_db_closes_unhealthy_connection_and_tx_preserves_error(self):
+        closed = []
+
+        class BrokenConn:
+            in_transaction = False
+
+            def rollback(self):
+                raise sqlite3.OperationalError('broken reader')
+
+            def close(self):
+                closed.append(True)
+
+            def execute(self, *args, **kwargs):
+                return self
+
+        old_reader_db = app._reader_db
+        try:
+            app._reader_db = app.DB
+            app._idle_readers.clear()
+            with patch.object(app, '_connect', return_value=BrokenConn()):
+                with app.read_db():
+                    pass
+            self.assertEqual(closed, [True])
+            self.assertEqual(app._idle_readers, [])
+        finally:
+            app._reader_db = old_reader_db
+            app._idle_readers.clear()
+
+        with app.db() as conn:
+            with self.assertRaisesRegex(RuntimeError, 'original-failure'):
+                with app._tx(conn):
+                    conn.execute('ROLLBACK')
+                    raise RuntimeError('original-failure')
+
+    def test_unexpected_task_error_is_sanitized_and_logged(self):
+        sid = app.create(self.p)['id']
+        with patch.object(app, 'query', side_effect=RuntimeError('secret-internal-path')), \
+                self.assertLogs(app.logger, 'ERROR'):
+            app.run_task(sid, 0, self.task)
+        view = app.public(sid)
+        self.assertEqual(view['status'], 'blocked')
+        self.assertNotIn('secret-internal-path', view['error'] or '')
+
+    def test_lifespan_shutdown_wakes_long_poll_and_resets_client(self):
+        sid = app.create(self.p)['id']
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            ev = asyncio.Event()
+            with app._view_lock:
+                app._view_listeners[sid].add((loop, ev))
+            app._shared_client = object()
+            app._shared_client_factory = app.Client
+            try:
+                async with app.lifespan(app.app):
+                    self.assertFalse(ev.is_set())
+                self.assertTrue(ev.is_set())
+                self.assertIsNone(app._shared_client)
+            finally:
+                with app._view_lock:
+                    app._view_listeners.pop(sid, None)
+
+        asyncio.run(run())
+
+    def test_worker_cleans_stale_anchors_without_removing_running_resume_anchor(self):
+        cancelled = app.create(self.p)['id']
+        app.action(cancelled, 'cancel')
+        app._resume_anchors[cancelled] = (time.time() - 10, 0)
+
+        resumed = app.create(self.p)['id']
+        app.action(resumed, 'cancel')
+        app.action(resumed, 'resume')
+        self.assertIn(resumed, app._resume_anchors)
+
+        stop = threading.Event()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold_query(task):
+            entered.set()
+            release.wait(timeout=3)
+            return [], False
+
+        with patch.object(app, 'query', side_effect=hold_query):
+            t = threading.Thread(target=app.worker, args=(stop,))
+            t.start()
+            try:
+                self.assertTrue(entered.wait(timeout=3))
+                self.assertNotIn(cancelled, app._resume_anchors)
+                self.assertIn(resumed, app._resume_anchors)
+            finally:
+                release.set()
+                stop.set()
+                app.wake_worker()
+                t.join(3)
+                self.assertFalse(t.is_alive())

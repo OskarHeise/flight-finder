@@ -2,6 +2,7 @@ import asyncio
 import csv
 import datetime as dt
 import gzip
+import importlib.metadata
 import io
 import json
 import logging
@@ -84,8 +85,33 @@ VERIFICATION_PAUSE = 60.0
 RECOVERY_INTERVAL = 4.0
 RECOVERY_DURATION = 15 * 60
 CACHE_TTL = 6 * 3600
+CACHE_CLEANUP_INTERVAL = 3600.0
 MAX_TASKS = 30000
 DEFAULT_PAGE_SIZE = 5
+MAX_ROUTE_LABEL_LEN = 200
+MAX_SEARCH_ID_LEN = 64
+MAX_BUDGET_EUR = Decimal('1000000')
+SQLITE_IN_CHUNK = 500
+_ALLOWED_PARAM_KEYS = frozenset({
+    'origins',
+    'destinations',
+    'start',
+    'end',
+    'min',
+    'max',
+    'roundtrip',
+    'alternate',
+    'openjaw',
+    'split_only',
+    'refresh_prices',
+    'max_price',
+    'route_labels',
+    'previous_search_id',
+})
+try:
+    _FAST_FLIGHTS_VERSION = importlib.metadata.version('fast-flights')
+except importlib.metadata.PackageNotFoundError:
+    _FAST_FLIGHTS_VERSION = '3.1.0'
 logger = logging.getLogger(__name__)
 
 # This standalone app uses direct connections; the host session's disabled proxy is not an app setting.
@@ -144,6 +170,7 @@ _in_flight_tasks: dict[str, set[int]] = {}
 
 _query_locks_guard = threading.Lock()
 _query_locks: dict[str, tuple[threading.Lock, int]] = {}
+_airports_lock = threading.Lock()
 
 
 class TaskAborted(Exception):
@@ -420,7 +447,7 @@ def _parse_max_price(value) -> float | None:
     message = 'Inserisci un budget massimo positivo in euro, con al massimo due decimali'
     try:
         price = Decimal(str(value))
-        if not price.is_finite() or price <= 0 or price != price.quantize(Decimal('0.01')):
+        if not price.is_finite() or price <= 0 or price > MAX_BUDGET_EUR or price != price.quantize(Decimal('0.01')):
             raise ValueError(message)
     except InvalidOperation as exc:
         raise ValueError(message) from exc
@@ -449,7 +476,7 @@ def _spread_indices(count: int) -> list[int]:
 def _plan_shape(p: dict, today: dt.date | None = None) -> tuple[dict, int, int, int]:
     if not isinstance(p, dict):
         raise ValueError('Parametri di ricerca non validi')
-    normalized = dict(p)
+    normalized = {k: v for k, v in p.items() if k in _ALLOWED_PARAM_KEYS}
     if 'refresh_prices' in normalized and not isinstance(normalized['refresh_prices'], bool):
         raise ValueError('Opzione di aggiornamento prezzi non valida')
     for option in ('roundtrip', 'openjaw', 'alternate', 'split_only'):
@@ -458,11 +485,14 @@ def _plan_shape(p: dict, today: dt.date | None = None) -> tuple[dict, int, int, 
     if 'route_labels' in normalized:
         labels = normalized['route_labels']
         if not isinstance(labels, dict) or any(
-            key not in ('origins', 'destinations') or not isinstance(label, str)
+            key not in ('origins', 'destinations') or not isinstance(label, str) or len(label) > MAX_ROUTE_LABEL_LEN
             for key, label in labels.items()
         ):
             raise ValueError('Nomi dei luoghi non validi')
-    if 'previous_search_id' in normalized and not isinstance(normalized['previous_search_id'], str):
+    if 'previous_search_id' in normalized and (
+        not isinstance(normalized['previous_search_id'], str)
+        or len(normalized['previous_search_id']) > MAX_SEARCH_ID_LEN
+    ):
         raise ValueError('Riferimento alla ricerca precedente non valido')
     if 'max_price' in normalized:
         normalized['max_price'] = _parse_max_price(normalized['max_price'])
@@ -709,6 +739,7 @@ def _create_tables(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_cache_meta_stamp ON cache_meta(stamp)')
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS source_state (
@@ -762,6 +793,7 @@ def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_cache_meta_stamp ON cache_meta(stamp)')
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS source_state (
@@ -926,8 +958,12 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             _migrate_v2_to_v3(conn)
             conn.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
             conn.execute('COMMIT')
-        except Exception:
-            conn.execute('ROLLBACK')
+        except BaseException:
+            if conn.in_transaction:
+                try:
+                    conn.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
             raise
 
 
@@ -936,6 +972,8 @@ def _connect(*, check_same_thread: bool):
     try:
         conn.execute('PRAGMA foreign_keys=ON')
         conn.execute('PRAGMA synchronous=NORMAL')
+        conn.execute('PRAGMA temp_store=MEMORY')
+        conn.execute('PRAGMA cache_size=-16000')
         _ensure_schema(conn)
         return conn
     except Exception:
@@ -966,17 +1004,27 @@ def read_db():
     if conn is None:
         conn = _connect(check_same_thread=False)
         conn.execute('PRAGMA query_only=ON')
+    healthy = True
     try:
         yield conn
     finally:
         # End the snapshot before pooling, even on an exception. Otherwise
         # stale readers can prevent WAL checkpoints for the life of the app.
-        conn.rollback()
-        with _reader_lock:
-            if pooled and _reader_db == DB and len(_idle_readers) < 8:
-                _idle_readers.append(conn)
-            else:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            healthy = False
+        reused = False
+        if healthy:
+            with _reader_lock:
+                if pooled and _reader_db == DB and len(_idle_readers) < 8:
+                    _idle_readers.append(conn)
+                    reused = True
+        if not reused:
+            try:
                 conn.close()
+            except sqlite3.Error:
+                pass
 
 
 @contextmanager
@@ -985,8 +1033,12 @@ def _tx(conn: sqlite3.Connection):
     try:
         yield conn
         conn.execute('COMMIT')
-    except Exception:
-        conn.execute('ROLLBACK')
+    except BaseException:
+        if conn.in_transaction:
+            try:
+                conn.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
         raise
 
 
@@ -1312,7 +1364,7 @@ def _store_task_result(
     *,
     outcome: str | None = None,
     http_attempts: int = 0,
-) -> None:
+) -> bool:
     resolved_outcome = outcome
     if resolved_outcome is None:
         if offers:
@@ -1331,7 +1383,7 @@ def _store_task_result(
         (int(bool(cached)), completed_at, resolved_outcome, int(http_attempts), search_id, task_index),
     )
     if cur.rowcount == 0:
-        return
+        return False
     if not cached and search_id in _callback_recovery:
         _callback_recovery[search_id].failures = 0
     # A successful retry supersedes any provisional fares from a partially
@@ -1355,6 +1407,7 @@ def _store_task_result(
         """,
         (int(bool(cached)), int(http_attempts), int(bool(offers or replaced)), search_id),
     )
+    return True
 
 
 def _increment_task_attempts(search_id: str, task_index: int, http_attempts: int) -> None:
@@ -1912,8 +1965,33 @@ def _wait_for_source(should_continue):
             rate_cond.wait(timeout=min(wait, 60))
 
 
+def _header_ci(headers, name: str) -> str | None:
+    if not headers:
+        return None
+    target = name.lower()
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if isinstance(k, str) and k.lower() == target:
+                return v
+        return None
+    value = headers.get(target)
+    if value is not None:
+        return value
+    items = getattr(headers, 'items', None)
+    if callable(items):
+        for k, v in items():
+            if isinstance(k, str) and k.lower() == target:
+                return v
+    return None
+
+
+def _is_consent_host(hostname: str | None) -> bool:
+    return bool(hostname and hostname.lower().startswith('consent.google.'))
+
+
 def _request_flights_result(params, should_continue, *, expected=None, on_http_attempt=None) -> SourceParseResult:
     global source_pause_until, source_pause_code, source_pause_reason, source_pause_source
+    global source_pause_http_status, source_pause_retry_after, source_pause_updated_at
     global _passive_successes
     raw_o = expected[0] if expected else None
     raw_d = expected[1] if expected else None
@@ -1959,7 +2037,7 @@ def _request_flights_result(params, should_continue, *, expected=None, on_http_a
         final_url = urlsplit(str(getattr(res, 'url', '')))
         html = res.text
         headers = getattr(res, 'headers', None) or {}
-        retry_after = headers.get('retry-after') or headers.get('Retry-After')
+        retry_after = _header_ci(headers, 'retry-after')
         parsed_ra = _parse_retry_after(retry_after)
 
         if res.status_code in (429, 403) or final_url.path.startswith('/sorry/') or 'unusual traffic' in html.lower():
@@ -1991,7 +2069,7 @@ def _request_flights_result(params, should_continue, *, expected=None, on_http_a
             )
             raise RateLimitError(msg, diagnostic=diag)
 
-        if final_url.hostname == 'consent.google.com':
+        if _is_consent_host(final_url.hostname):
             _reset_http_client(client)
             pause = _verification_pause(retry_after)
             pause_src = 'provider_retry_after' if (parsed_ra is not None and parsed_ra >= VERIFICATION_PAUSE) else 'internal_limit'
@@ -2103,7 +2181,11 @@ def _request_flights_result(params, should_continue, *, expected=None, on_http_a
                     source_pause_until = max(source_pause_until, time.monotonic() + INCOMPLETE_PAGE_PAUSE)
                     source_pause_code = 'incomplete_page'
                     source_pause_reason = str(exc)
+                    source_pause_http_status = res.status_code
+                    source_pause_retry_after = None
                     source_pause_source = 'internal_limit'
+                    source_pause_updated_at = time.time()
+                _notify_views()
                 if attempt_idx:
                     diag = SourceDiagnostic(
                         outcome=OUTCOME_INCOMPLETE_PAGE,
@@ -2153,7 +2235,11 @@ def _request_flights_result(params, should_continue, *, expected=None, on_http_a
                 source_pause_until = max(source_pause_until, time.monotonic() + INCOMPLETE_PAGE_PAUSE)
                 source_pause_code = 'incomplete_page'
                 source_pause_reason = result.diagnostic.message
+                source_pause_http_status = res.status_code
+                source_pause_retry_after = None
                 source_pause_source = 'internal_limit'
+                source_pause_updated_at = time.time()
+            _notify_views()
             if attempt_idx:
                 diag = SourceDiagnostic(
                     outcome=OUTCOME_INCOMPLETE_PAGE,
@@ -2522,16 +2608,20 @@ def materialize_page(conn: sqlite3.Connection, entries: tuple[tuple, ...] | list
                 seen_ids.add(oid)
                 needed_ids.append(oid)
 
-    placeholders = ','.join('?' for _ in needed_ids)
-    rows = conn.execute(
-        f"""
-        SELECT id, kind, origin, destination, dep_date, ret_date, price, stops,
-               airlines_json, url, found_at, segments_json
-        FROM search_offers
-        WHERE id IN ({placeholders})
-        """,
-        needed_ids,
-    ).fetchall()
+    rows = []
+    for id_chunk in batched(needed_ids, SQLITE_IN_CHUNK):
+        placeholders = ','.join('?' for _ in id_chunk)
+        rows.extend(
+            conn.execute(
+                f"""
+                SELECT id, kind, origin, destination, dep_date, ret_date, price, stops,
+                       airlines_json, url, found_at, segments_json
+                FROM search_offers
+                WHERE id IN ({placeholders})
+                """,
+                id_chunk,
+            ).fetchall()
+        )
 
     offer_map = {r[0]: _row_to_offer(r[1:]) for r in rows}
     for offer in offer_map.values():
@@ -2947,9 +3037,10 @@ def run_task(
     except SourceResponseError as exc:
         _increment_task_attempts(search_id, index, http_attempts)
         _record_task_error(search_id, str(exc), diagnostic=exc.diagnostic)
-    except Exception as exc:
+    except Exception:
+        logger.exception('Unexpected error in task %s:%s', search_id, index)
         _increment_task_attempts(search_id, index, http_attempts)
-        _record_task_error(search_id, str(exc))
+        _record_task_error(search_id, 'Errore imprevisto durante la verifica. Avanzamento salvato, scegli Riprendi.')
     finally:
         _clear_in_flight(search_id, index)
         wake_worker()
@@ -2960,24 +3051,26 @@ def _consume_cache(conn, search_id, rows, not_before, *, skip_active=False, para
     candidates = {_task_cache_key(row[1:], parameters): row for row in rows}
     if not candidates:
         return set(), False
-    placeholders = ','.join('?' for _ in candidates)
-    hits = conn.execute(
-        f"""
-        SELECT c.key, c.data, m.outcome
-        FROM cache c LEFT JOIN cache_meta m ON m.key = c.key AND m.stamp = c.stamp
-        WHERE c.key IN ({placeholders}) AND c.stamp > ?
-        """,
-        (*candidates, _cache_cutoff(not_before)),
-    )
+    cutoff = _cache_cutoff(not_before)
     cached = {}
-    confirmed_empty = False
-    for key, raw, meta_outcome in hits:
-        index, *task = candidates[key]
-        item = _decode_cache(raw, meta_outcome, task)
-        if item is not None:
-            cached[index] = item
-            confirmed_empty |= not task[3] and item[1] == OUTCOME_CONFIRMED_EMPTY
+    for key_chunk in batched(candidates, SQLITE_IN_CHUNK):
+        placeholders = ','.join('?' for _ in key_chunk)
+        hits = conn.execute(
+            f"""
+            SELECT c.key, c.data, m.outcome
+            FROM cache c LEFT JOIN cache_meta m ON m.key = c.key AND m.stamp = c.stamp
+            WHERE c.key IN ({placeholders}) AND c.stamp > ?
+            """,
+            (*key_chunk, cutoff),
+        )
+        for key, raw, meta_outcome in hits:
+            index, *task = candidates[key]
+            item = _decode_cache(raw, meta_outcome, task)
+            if item is not None:
+                cached[index] = (task, item)
 
+    applied: set[int] = set()
+    confirmed_empty = False
     for batch in batched(cached.items(), CACHE_BATCH_SIZE):
         with write_lock, _tx(conn):
             if not _search_is_running(search_id, conn):
@@ -2986,18 +3079,22 @@ def _consume_cache(conn, search_id, rows, not_before, *, skip_active=False, para
                 with _in_flight_lock:
                     busy = set(_in_flight_tasks.get(search_id, ()))
             now = time.time()
-            for index, (offers, outcome) in batch:
+            for index, (task, (offers, outcome)) in batch:
                 if skip_active and index in busy:
                     continue
-                _store_task_result(conn, search_id, index, offers, True, now, outcome=outcome)
-    if cached:
+                if _store_task_result(conn, search_id, index, offers, True, now, outcome=outcome):
+                    applied.add(index)
+                    confirmed_empty |= not task[3] and outcome == OUTCOME_CONFIRMED_EMPTY
+    if applied:
         _notify_views(search_id)
-    return set(cached), confirmed_empty
+    return applied, confirmed_empty
 
 
 def _scan_cache(conn, search_id, busy, after, *, include_saved=False):
     """One bounded sweep on activation, including hits behind a long run of misses."""
     row = conn.execute('SELECT parameters_json, started_at FROM searches WHERE id = ?', (search_id,)).fetchone()
+    if not row:
+        return None
     parameters = json.loads(row[0])
     not_before = row[1] if not include_saved and parameters.get('refresh_prices') else 0
     if not conn.execute('SELECT 1 FROM cache WHERE stamp > ? LIMIT 1', (_cache_cutoff(not_before),)).fetchone():
@@ -3413,6 +3510,7 @@ def _next_batches(
 
     leg_prices: dict[tuple[str, str, str], float] | None = None
     out_batches: deque[_BatchJob] = deque()
+    any_date_cached = False
 
     for dep_d, ret_d in target_dates:
         date_rows = conn.execute(
@@ -3426,7 +3524,20 @@ def _next_batches(
         ).fetchall()
         if not date_rows:
             continue
-        cached_date, _ = _consume_cache(conn, search_id, date_rows, not_before, parameters=parameters)
+        cached_date, date_consumed_empty = _consume_cache(
+            conn, search_id, date_rows, not_before, parameters=parameters
+        )
+        if cached_date:
+            any_date_cached = True
+            if date_consumed_empty:
+                extra, wait_for_outbound, busy_outbound_exists = _analyze_split_dependencies(
+                    conn, search_id, parameters, busy
+                )
+                if extra:
+                    _mark_superfluous_tasks(conn, search_id, extra)
+                    cached_date.update(extra)
+                    if not _search_is_running(search_id, conn):
+                        return deque()
         uncached_rows = [r for r in date_rows if r[0] not in cached_date and r[0] not in busy_set]
         if not ret_d:
             elig = [r for r in uncached_rows if r[0] not in wait_for_outbound]
@@ -3555,6 +3666,8 @@ def _next_batches(
         if len(out_batches) >= WORKERS * 2:
             break
 
+    if any_date_cached and not out_batches:
+        wake_worker()
     return out_batches
 
 
@@ -3813,9 +3926,10 @@ def run_batch(
     except SourceResponseError as exc:
         _increment_task_attempts(search_id, batch.indices[0], http_attempts)
         _record_task_error(search_id, str(exc), diagnostic=exc.diagnostic)
-    except Exception as exc:
+    except Exception:
+        logger.exception('Unexpected error in batch %s:%s', search_id, batch.indices)
         _increment_task_attempts(search_id, batch.indices[0], http_attempts)
-        _record_task_error(search_id, str(exc))
+        _record_task_error(search_id, 'Errore imprevisto durante la verifica. Avanzamento salvato, scegli Riprendi.')
     finally:
         _clear_in_flight_many(search_id, batch.indices)
         wake_worker()
@@ -3831,14 +3945,18 @@ def worker(stop: threading.Event) -> None:
     cache_scans: dict[str, tuple[float, int | None]] = {}
     rr_last_id: str | None = None
     should_check = True
+    last_cache_cleanup = time.monotonic()
 
     # Each task borrows an exclusive connection until its future ends. Close these
     # connections after all executor threads have stopped, including on shutdown.
     with db() as conn, ExitStack() as task_connections, ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        with write_lock, _tx(conn):
-            conn.execute(
-                'CREATE INDEX IF NOT EXISTS idx_search_tasks_dates ON search_tasks(search_id, status, dep_date, ret_date, task_index)'
-            )
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_search_tasks_dates'"
+        ).fetchone():
+            with write_lock, _tx(conn):
+                conn.execute(
+                    'CREATE INDEX IF NOT EXISTS idx_search_tasks_dates ON search_tasks(search_id, status, dep_date, ret_date, task_index)'
+                )
         _worker_failed.clear()
         while not stop.is_set():
             if should_check or worker_wake.is_set():
@@ -3864,15 +3982,18 @@ def worker(stop: threading.Event) -> None:
                 active_set = {r[0] for r in active_rows}
                 # Clean up finished searches without taking the database writer
                 # lock on each scheduling pass while a long search is recovering.
-                stale_recoveries = _callback_recovery.keys() - active_set
-                if stale_recoveries:
+                if _callback_recovery or _resume_anchors:
                     with write_lock:
+                        stale_recoveries = [sid for sid in _callback_recovery if sid not in active_set]
                         for sid in stale_recoveries:
-                            _callback_recovery.pop(sid, None)
-                for stale_sid in cache_scans.keys() - active_set:
-                    cache_scans.pop(stale_sid)
-                for stale_sid in _resume_anchors.keys() - active_set:
-                    _resume_anchors.pop(stale_sid, None)
+                            if not _search_is_running(sid, conn):
+                                _callback_recovery.pop(sid, None)
+                        stale_anchors = [sid for sid in _resume_anchors if sid not in active_set]
+                        for sid in stale_anchors:
+                            if not _search_is_running(sid, conn):
+                                _resume_anchors.pop(sid, None)
+                for stale_sid in list(cache_scans.keys() - active_set):
+                    cache_scans.pop(stale_sid, None)
                 for stale_sid in list(rt_buffers):
                     if stale_sid not in active_set:
                         rt_buffers.pop(stale_sid, None)
@@ -3880,6 +4001,13 @@ def worker(stop: threading.Event) -> None:
                     for stale_sid in list(unbatched_tasks):
                         if stale_sid not in active_set:
                             unbatched_tasks.pop(stale_sid, None)
+
+                if not active_rows and not pending and time.monotonic() - last_cache_cleanup >= CACHE_CLEANUP_INTERVAL:
+                    try:
+                        _cleanup_expired_cache()
+                    except sqlite3.Error:
+                        logger.warning('Periodic cache cleanup failed', exc_info=True)
+                    last_cache_cleanup = time.monotonic()
 
                 if active_rows:
                     pause_info = _current_source_pause(conn)
@@ -3917,8 +4045,12 @@ def worker(stop: threading.Event) -> None:
                             if after is not None:
                                 try:
                                     after = _scan_cache(conn, sid, busy, after)
-                                except Exception as exc:
-                                    _record_task_error(sid, str(exc))
+                                except Exception:
+                                    logger.exception('Cache scan failed for search %s', sid)
+                                    _record_task_error(
+                                        sid,
+                                        'Errore interno durante la lettura della cache. Avanzamento salvato, scegli Riprendi.',
+                                    )
                                     continue
                                 cache_scans[sid] = (token, after)
                                 if after is not None:
@@ -3941,8 +4073,12 @@ def worker(stop: threading.Event) -> None:
                                 batches = _next_batches(conn, sid, busy, sid_unbatched)
                             else:
                                 batches = deque(_single_batch_job(idx, tuple(t)) for idx, t in _next_tasks(conn, sid, busy))
-                        except Exception as exc:
-                            _record_task_error(sid, str(exc))
+                        except Exception:
+                            logger.exception('Task scheduling failed for search %s', sid)
+                            _record_task_error(
+                                sid,
+                                'Errore interno durante la pianificazione delle richieste. Avanzamento salvato, scegli Riprendi.',
+                            )
                             continue
                         if batches:
                             if pause_active:
@@ -3988,8 +4124,12 @@ def worker(stop: threading.Event) -> None:
                                 available_connections.pop() if available_connections
                                 else task_connections.enter_context(db(check_same_thread=False))
                             )
-                        except sqlite3.Error as exc:
-                            _record_task_error(sid, str(exc))
+                        except sqlite3.Error:
+                            logger.exception('Failed to open worker task connection for search %s', sid)
+                            _record_task_error(
+                                sid,
+                                'Archivio temporaneamente non disponibile. Avanzamento salvato, scegli Riprendi.',
+                            )
                             continue
                         _mark_in_flight_many(sid, batch.indices)
                         try:
@@ -4082,15 +4222,75 @@ async def lifespan(app_instance: FastAPI):
         stop.set()
         wake_worker()
         _notify_rate_waiters()
+        _notify_views()
         await asyncio.to_thread(thread.join, 45)
+        _reset_http_client()
         with _reader_lock:
             _reader_db = None
             while _idle_readers:
                 _idle_readers.pop().close()
+        try:
+            with db() as conn:
+                conn.execute('PRAGMA optimize')
+                conn.execute('PRAGMA wal_checkpoint(PASSIVE)')
+        except sqlite3.Error:
+            pass
+
+
+_HTML_CSP = (
+    b"default-src 'self'; "
+    b"script-src 'self'; "
+    b"style-src 'self' 'unsafe-inline'; "
+    b"img-src 'self' data:; "
+    b"font-src 'self'; "
+    b"connect-src 'self'; "
+    b"worker-src 'self'; "
+    b"object-src 'none'; "
+    b"base-uri 'self'; "
+    b"frame-ancestors 'none'"
+)
+_BASE_SECURITY_HEADERS = (
+    (b'x-content-type-options', b'nosniff'),
+    (b'x-frame-options', b'DENY'),
+    (b'referrer-policy', b'no-referrer'),
+    (b'permissions-policy', b'camera=(), microphone=(), geolocation=()'),
+)
+
+
+class _SecurityHeadersMiddleware:
+    """Zero-overhead pure ASGI middleware for security and cache-control headers."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http':
+            await self.app(scope, receive, send)
+            return
+        path = scope.get('path') or ''
+
+        async def send_with_headers(message):
+            if message['type'] == 'http.response.start':
+                raw_headers = list(message.get('headers') or ())
+                existing = {k.lower() for k, _ in raw_headers}
+                for key, val in _BASE_SECURITY_HEADERS:
+                    if key not in existing:
+                        raw_headers.append((key, val))
+                if path == '/' and b'content-security-policy' not in existing:
+                    raw_headers.append((b'content-security-policy', _HTML_CSP))
+                elif path.startswith('/api/') and b'cache-control' not in existing:
+                    raw_headers.append((b'cache-control', b'no-store'))
+                elif path.startswith('/static/') and b'cache-control' not in existing:
+                    raw_headers.append((b'cache-control', b'no-cache'))
+                message = {**message, 'headers': raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=4096, compresslevel=4)
+app.add_middleware(_SecurityHeadersMiddleware)
 
 
 @app.exception_handler(sqlite3.OperationalError)
@@ -4123,8 +4323,12 @@ def public(search_id: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE, direct
         previous_best = None
         previous_id = meta['parameters'].get('previous_search_id')
         if previous_id and meta['status'] == 'complete':
-            previous = _read_meta(conn, previous_id)
-            previous_best = result_snapshot(conn, previous, direct, expand_budget=expand_budget).best_price
+            try:
+                previous = _read_meta(conn, previous_id)
+            except ValueError:
+                previous = None
+            if previous is not None:
+                previous_best = result_snapshot(conn, previous, direct, expand_budget=expand_budget).best_price
 
     total_tasks = meta['total_tasks']
     done = meta['done']
@@ -4216,7 +4420,7 @@ def health():
         return JSONResponse({'ok': False, 'worker_recovering': True}, status_code=503)
     return {
         'ok': True,
-        'source': 'Google Flights · fast-flights 3.1.0',
+        'source': f'Google Flights · fast-flights {_FAST_FLIGHTS_VERSION}',
         'source_wait_seconds': max(0, round(pause_info['remaining'])),
         'source_pause_code': pause_info['code'],
         'source_wait_source': pause_info['source'],
@@ -4292,7 +4496,6 @@ def _estimate_remaining_pacing(meta: dict, remaining: int) -> int:
     if remaining <= 0:
         return 0
     params = meta.get('parameters') or {}
-    total = max(1, int(meta.get('total_tasks') or remaining))
     try:
         s_d = dt.date.fromisoformat(params.get('start', ''))
         e_d = dt.date.fromisoformat(params.get('end', ''))
@@ -4427,6 +4630,8 @@ def _unchanged(search_id: str, revision: int, flights: int) -> bool:
 async def search_view(i: str, page: int = 1, direct: bool = False, since: int | None = None,
                       flights: int = 0, known_offers: int | None = None, expand_budget: bool = False):
     """Optional long poll. Subscribe before checking to avoid losing the last commit."""
+    if page < 1:
+        raise HTTPException(400, 'Pagina non valida')
     if since is not None:
         pair = (asyncio.get_running_loop(), asyncio.Event())
         with _view_lock:
@@ -4553,33 +4758,36 @@ def action(i: str, action: str):
 
 def airports():
     if not AIRPORTS_PATH.exists():
-        try:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            raw = opener.open(
-                'https://davidmegginson.github.io/ourairports-data/airports.csv',
-                timeout=10,
-            ).read().decode('utf-8-sig')
-            rows = [
-                {
-                    'iata': r['iata_code'],
-                    'name': r['name'],
-                    'city': r['municipality'],
-                    'country': r['iso_country'],
-                    'region': r['iso_region'],
-                    'lat': float(r['latitude_deg']),
-                    'lon': float(r['longitude_deg']),
-                }
-                for r in csv.DictReader(io.StringIO(raw))
-                if len(r['iata_code']) == 3 and r['scheduled_service'] == 'yes' and r['type'] != 'closed'
-            ]
-            temp = AIRPORTS_PATH.with_suffix(f'.{uuid.uuid4().hex}.tmp')
-            try:
-                temp.write_text(json.dumps(rows), encoding='utf8')
-                temp.replace(AIRPORTS_PATH)
-            finally:
-                temp.unlink(missing_ok=True)
-        except Exception as exc:
-            raise HTTPException(503, 'Catalogo non disponibile: ' + str(exc))
+        with _airports_lock:
+            if not AIRPORTS_PATH.exists():
+                try:
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    raw = opener.open(
+                        'https://davidmegginson.github.io/ourairports-data/airports.csv',
+                        timeout=10,
+                    ).read().decode('utf-8-sig')
+                    rows = [
+                        {
+                            'iata': r['iata_code'],
+                            'name': r['name'],
+                            'city': r['municipality'],
+                            'country': r['iso_country'],
+                            'region': r['iso_region'],
+                            'lat': float(r['latitude_deg']),
+                            'lon': float(r['longitude_deg']),
+                        }
+                        for r in csv.DictReader(io.StringIO(raw))
+                        if len(r['iata_code']) == 3 and r['scheduled_service'] == 'yes' and r['type'] != 'closed'
+                    ]
+                    temp = AIRPORTS_PATH.with_suffix(f'.{uuid.uuid4().hex}.tmp')
+                    try:
+                        temp.write_text(json.dumps(rows), encoding='utf8')
+                        temp.replace(AIRPORTS_PATH)
+                    finally:
+                        temp.unlink(missing_ok=True)
+                except Exception as exc:
+                    logger.warning('Failed to refresh airport catalog: %s', exc)
+                    raise HTTPException(503, 'Catalogo aeroporti temporaneamente non disponibile.')
     return json.loads(AIRPORTS_PATH.read_text(encoding='utf8'))
 
 
@@ -4592,7 +4800,10 @@ def _encoded_json(path: Path, version: str, compressed: bool) -> bytes:
 def _catalog_response(request: Request, path: Path) -> Response:
     # These are already serialized local datasets. Reuse compressed bytes and
     # let browsers revalidate without re-sending megabytes on every reload.
-    stat = path.stat()
+    try:
+        stat = path.stat()
+    except FileNotFoundError as exc:
+        raise HTTPException(404, 'Risorsa non trovata') from exc
     version = f'{stat.st_mtime_ns:x}-{stat.st_size:x}'
     etag = f'W/"{version}"'
     headers = {'ETag': etag, 'Vary': 'Accept-Encoding', 'Cache-Control': 'public, max-age=3600'}
@@ -4633,4 +4844,6 @@ app.mount('/static', StaticFiles(directory=ROOT / 'static'), name='static')
 if __name__ == '__main__':
     import uvicorn
 
-    uvicorn.run(app, host='0.0.0.0', port=8010)
+    bind_host = os.environ.get('FLIGHT_FINDER_BIND_HOST') or '0.0.0.0'
+    bind_port = int(os.environ.get('FLIGHT_FINDER_BIND_PORT') or '8010')
+    uvicorn.run(app, host=bind_host, port=bind_port, timeout_graceful_shutdown=10)

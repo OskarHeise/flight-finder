@@ -505,6 +505,25 @@ class EngineTests(unittest.TestCase):
         early_out_dates = [t[2] for t in tasks[:25] if t[3] == '' and t[0] in ('TRN', 'MXP')]
         self.assertIn('2027-01-06', early_out_dates)
 
+    def test_unknown_parameter_keys_stripped_and_input_bounds_enforced(self):
+        p = dict(self.p, roundtrip=False, injected='drop_me', extra_nested={'a': 1})
+        normalized, _ = app.plan(p)
+        self.assertNotIn('injected', normalized)
+        self.assertNotIn('extra_nested', normalized)
+        created = app.create(p)
+        self.assertNotIn('injected', created['parameters'])
+        self.assertNotIn('extra_nested', created['parameters'])
+
+        for bad in (
+            dict(self.p, route_labels={'origins': 'x' * (app.MAX_ROUTE_LABEL_LEN + 1)}),
+            dict(self.p, previous_search_id='a' * (app.MAX_SEARCH_ID_LEN + 1)),
+            dict(self.p, max_price=1000000.01),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(HTTPException) as exc:
+                    app.create(bad)
+                self.assertEqual(exc.exception.status_code, 400)
+
 
 if __name__ == '__main__':
     unittest.main()

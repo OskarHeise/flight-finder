@@ -17,5 +17,5 @@ COPY static/ ./static/
 USER flightfinder
 EXPOSE 8010
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/api/health', timeout=3).close()"]
+    CMD ["python", "-c", "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:8010/api/health', timeout=3).close()"]
 CMD ["python", "app.py"]

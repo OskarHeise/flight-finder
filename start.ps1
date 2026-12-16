@@ -19,3 +19,4 @@ if (-not (Test-Path $venvPython)) {
 }
 
 & $venvPython app.py
+exit $LASTEXITCODE

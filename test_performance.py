@@ -2179,6 +2179,70 @@ class MultiAirportBatchTests(unittest.TestCase):
         app.restore_source_state(force=True)
         self.assertEqual(app._passive_successes, 0)
 
+    def test_consume_cache_returns_only_applied_rows_and_chunks_sql_in_clauses(self):
+        p = {
+            'origins': ['VCE', 'TSF', 'MXP'],
+            'destinations': ['BCN', 'MAD'],
+            'start': '2027-02-20',
+            'end': '2027-02-20',
+            'roundtrip': False,
+        }
+        _, tasks = app.plan(p)
+        for idx, task in enumerate(tasks):
+            app._write_cache_entry(
+                app.cache_key(task),
+                [test_engine.make_offer(task[0], task[1], task[2], 30 + idx)],
+                app.OUTCOME_VERIFIED_OFFERS,
+            )
+        sid = app.create(p)['id']
+        app._mark_in_flight(sid, 0)
+        try:
+            with app.db() as conn, patch.object(app, 'SQLITE_IN_CHUNK', 2):
+                rows = [(idx, *t) for idx, t in enumerate(tasks)]
+                applied, consumed_empty = app._consume_cache(
+                    conn, sid, rows, 0.0, skip_active=True, parameters=p
+                )
+            self.assertFalse(consumed_empty)
+            self.assertNotIn(0, applied)
+            self.assertEqual(applied, set(range(1, len(tasks))))
+            with patch.object(app, 'SQLITE_IN_CHUNK', 2):
+                view = app.public(sid, limit=10)
+            self.assertEqual(len(view['results']), len(tasks) - 1)
+        finally:
+            app._clear_in_flight(sid, 0)
+
+    def test_next_batches_wakes_worker_and_prunes_when_date_rows_all_hit_cache(self):
+        # Roundtrip with 2 origins x 2 destinations x 5 days so date_rows loop can hit cache on a slice
+        # that was re-selected past candidate_rows.
+        p = {
+            'origins': ['VCE', 'TSF'],
+            'destinations': ['BCN', 'GRO'],
+            'start': '2027-03-01',
+            'end': '2027-03-05',
+            'min': 3,
+            'max': 3,
+            'roundtrip': True,
+            'split_only': True,
+            'alternate': False,
+            'openjaw': False,
+        }
+        _, tasks = app.plan(p)
+        sid = app.create(p)['id']
+        # Pre-seed cache ONLY for the outbound one-ways on 2027-03-01 as confirmed_empty,
+        # while keeping candidate_rows small enough to enter the target_dates loop.
+        target_day = '2027-03-01'
+        for t in tasks:
+            if t[2] == target_day and t[0] in ('VCE', 'TSF'):
+                app._write_cache_entry(app.cache_key(t), [], app.OUTCOME_CONFIRMED_EMPTY)
+        app.worker_wake.clear()
+        with app.db() as conn, patch.object(app, 'CACHE_SCAN_SIZE', 1):
+            batches = app._next_batches(conn, sid, [], set())
+            # Either batches were produced for other dates or wake_worker was signaled after draining cache.
+            self.assertTrue(bool(batches) or app.worker_wake.is_set())
+        # Verify the confirmed_empty outbound legs pruned their corresponding 2027-03-04 returns!
+        view = app.public(sid)
+        self.assertGreater(view['superfluous_tasks'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

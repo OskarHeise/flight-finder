@@ -1,10 +1,23 @@
 services:
   web:
     build: .
+    init: true
     ports:
       - "${FLIGHT_FINDER_HOST:-127.0.0.1}:${FLIGHT_FINDER_PORT:-8011}:8010"
     volumes:
       - data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
     stop_grace_period: 60s
 

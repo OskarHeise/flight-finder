@@ -19,11 +19,13 @@ if __name__ == "__main__":
     kernel.CreateEventW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
     kernel.CreateEventW.restype = wintypes.HANDLE
     kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
     stop = kernel.CreateEventW(None, False, False, r"Local\DEV.FlightFinder.Stop")
     if not stop:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        LocalServer(uvicorn.Config(app, host="127.0.0.1", port=8010)).run()
+        LocalServer(uvicorn.Config(app, host="127.0.0.1", port=8010, timeout_graceful_shutdown=10)).run()
     finally:
         kernel.CloseHandle(stop)
