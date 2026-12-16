@@ -1,6 +1,7 @@
 ﻿"""Deterministic local benchmark on a simulated source (no Google requests, no real DB writes)."""
 import datetime as dt
 import json
+import math
 import socket
 import statistics
 import sys
@@ -9,13 +10,14 @@ import time
 import tracemalloc
 import urllib.request
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import uvicorn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app
+from fare_index import CompactOffer, build_index
+from flight_source import OUTCOME_CONFIRMED_EMPTY, OUTCOME_VERIFIED_OFFERS, parse_flights_outcome
 import test_engine
 
 REF_TODAY = dt.date(2026, 6, 1)
@@ -24,8 +26,151 @@ REF_TODAY = dt.date(2026, 6, 1)
 def _percentile(sorted_values: list[float], pct: float) -> float:
     if not sorted_values:
         return 0.0
-    idx = max(0, min(len(sorted_values) - 1, int(round((pct / 100.0) * len(sorted_values))) - 1))
+    idx = max(0, min(len(sorted_values) - 1, math.ceil((pct / 100.0) * len(sorted_values)) - 1))
     return sorted_values[idx]
+
+
+def benchmark_parser() -> None:
+    fixtures_dir = app.ROOT / 'tests/fixtures'
+    fg_data = json.loads((fixtures_dir / 'flight-groups.json').read_text(encoding='utf8'))
+    nr_data = json.loads((fixtures_dir / 'no-results.json').read_text(encoding='utf8'))
+    fg_html = '<html><script class="ds:1">AF_initDataCallback({key:"ds:1",data:' + json.dumps(fg_data) + ',sideChannel:{}});</script></html>'
+    nr_html = '<html><script class="ds:1">AF_initDataCallback({key:"ds:1",data:' + json.dumps(nr_data) + ',sideChannel:{}});</script></html>'
+
+    # Synthesize a 40-flight multi-airport batch page.
+    multi_data = json.loads(json.dumps(fg_data))
+    origs = ('MXP', 'LIN', 'BGY')
+    dests = ('BNX', 'OMO', 'SJJ', 'TZL')
+    multi_data[1] = [[[[o, 0] for o in origs], [[d, 0] for d in dests]]]
+    template_row = multi_data[2][0][0]
+    batch_rows = []
+    for idx in range(40):
+        row = json.loads(json.dumps(template_row))
+        o = origs[idx % len(origs)]
+        d = dests[idx % len(dests)]
+        seg = row[0][2][0]
+        seg[3], seg[6] = o, d
+        seg[8] = [6 + (idx % 14), (idx * 7) % 60]
+        seg[10] = [8 + (idx % 14), (idx * 7) % 60]
+        row[1] = [[None, 35 + idx * 3], f'tok-{idx}']
+        batch_rows.append(row)
+    multi_data[2] = [batch_rows[:10]]
+    multi_data[3] = [batch_rows[10:]]
+    multi_html = '<html><script class="ds:1">AF_initDataCallback({key:"ds:1",data:' + json.dumps(multi_data) + ',sideChannel:{}});</script></html>'
+
+    cases = (
+        ('flight-groups (2 offers)', fg_html, dict(expected_origin='VCE', expected_destination='BCN', expected_date='2026-11-14'), OUTCOME_VERIFIED_OFFERS, 2),
+        ('no-results (empty)', nr_html, dict(expected_origin='TSF', expected_destination='BCN', expected_date='2026-11-14'), OUTCOME_CONFIRMED_EMPTY, 0),
+        ('multi-airport batch (40 offers)', multi_html, dict(expected_origins=origs, expected_destinations=dests, expected_date='2026-11-14'), OUTCOME_VERIFIED_OFFERS, 40),
+    )
+    parts = []
+    for label, page, kwargs, exp_outcome, exp_count in cases:
+        times_ms = []
+        for _ in range(40):
+            t0 = time.perf_counter()
+            res = parse_flights_outcome(page, **kwargs)
+            times_ms.append((time.perf_counter() - t0) * 1000.0)
+            assert res.outcome == exp_outcome and len(res.flights) == exp_count, res
+        times_ms.sort()
+        parts.append(f'{label}: med={statistics.median(times_ms):.2f} ms, p95={_percentile(times_ms, 95):.2f} ms')
+    print('Parser (40 runs each): ' + '; '.join(parts))
+
+
+def benchmark_fare_index() -> None:
+    # 1. Pure in-memory index build + deep pagination on 60,000 combinations
+    start = REF_TODAY + dt.timedelta(days=14)
+    params = {
+        'origins': ['VCE'],
+        'destinations': ['BCN'],
+        'start': start.isoformat(),
+        'end': (start + dt.timedelta(days=29)).isoformat(),
+        'min': 3,
+        'max': 7,
+        'roundtrip': True,
+        'alternate': False,
+        'openjaw': False,
+    }
+    compact_rows = []
+    row_id = 1
+    for day_offset in range(37):
+        day_date = start + dt.timedelta(days=day_offset)
+        day = day_date.isoformat()
+        day_ord = day_date.toordinal()
+        for variant in range(20):
+            price = 30 + (variant % 5) * 7 + (day_offset % 3)
+            dep_h = 6 + (variant // 2)
+            dep_m = (variant % 2) * 30
+            dep_dt = f'{day}T{dep_h:02d}:{dep_m:02d}'
+            arr_dt = f'{day}T{dep_h + 2:02d}:{dep_m:02d}'
+            for o, d in (('VCE', 'BCN'), ('BCN', 'VCE')):
+                compact_rows.append(
+                    CompactOffer(
+                        row_id, 'oneway', o, d, day, day_ord, '', price, 0,
+                        f'ow:{o}>{d}@{dep_dt}-{arr_dt}', o, d, dep_dt, arr_dt, '2026-06-01T00:00:00Z',
+                    )
+                )
+                row_id += 1
+
+    build_times_ms = []
+    index = None
+    for _ in range(15):
+        t0 = time.perf_counter()
+        index = build_index(params, compact_rows, False, app.local_to_utc_interval)
+        build_times_ms.append((time.perf_counter() - t0) * 1000.0)
+    build_times_ms.sort()
+    assert index is not None and index.total_results == 60000
+
+    seek_times_ms = []
+    for offset in (0, 200, 15000, 30000, 45000, 59990):
+        t0 = time.perf_counter()
+        entries = index.page(offset, 10)
+        seek_times_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert len(entries) == 10
+    seek_times_ms.sort()
+
+    # 2. Overlapping-arrival multi-chunk Fenwick tie seek (4,000 tied returns split into Fenwick chunks)
+    tie_params = {
+        'origins': ['VCE'],
+        'destinations': ['BCN'],
+        'start': '2027-01-01',
+        'end': '2027-01-01',
+        'min': 1,
+        'max': 1,
+        'roundtrip': True,
+        'alternate': False,
+        'openjaw': False,
+    }
+    d1 = dt.date(2027, 1, 1).toordinal()
+    d2 = dt.date(2027, 1, 2).toordinal()
+    tie_rows = [
+        CompactOffer(1, 'oneway', 'VCE', 'BCN', '2027-01-01', d1, '', 50.0, 0,
+                     'out-overlap', 'VCE', 'BCN', '2027-01-01T23:00', '2027-01-02T01:00', '')
+    ]
+    for i in range(4000):
+        # First 100 depart before arrival (00:00..01:00), remaining 3,900 split into Fenwick chunks
+        dep_min = i % 1440
+        dep_str = f'2027-01-02T{dep_min // 60:02d}:{dep_min % 60:02d}'
+        tie_rows.append(
+            CompactOffer(i + 2, 'oneway', 'BCN', 'VCE', '2027-01-02', d2, '', 50.0, 0,
+                         f'ret-{i:05d}', 'BCN', 'VCE', dep_str, dep_str, '')
+        )
+    tie_index = build_index(tie_params, tie_rows, False, app.local_to_utc_interval)
+    assert tie_index.total_results > 3500 and len(tie_index.runs) > 1
+    tie_seek_ms = []
+    for _ in range(30):
+        t0 = time.perf_counter()
+        page_entries = tie_index.page(tie_index.total_results - 15, 10)
+        tie_seek_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert len(page_entries) == 10
+    tie_seek_ms.sort()
+
+    print(
+        f'FareIndex (60k standalone): build med={statistics.median(build_times_ms):.2f} ms, '
+        f'p95={_percentile(build_times_ms, 95):.2f} ms; '
+        f'deep_page med={statistics.median(seek_times_ms):.3f} ms, max={seek_times_ms[-1]:.3f} ms; '
+        f'multi-chunk tie seek ({len(tie_index.runs)} chunks, {tie_index.total_results} ties) '
+        f'med={statistics.median(tie_seek_ms):.3f} ms, p95={_percentile(tie_seek_ms, 95):.3f} ms'
+    )
 
 
 def benchmark_search_queue(params: dict, label: str = 'Search queue') -> None:
@@ -280,12 +425,16 @@ def benchmark_end_to_end() -> None:
             srv_thread.start()
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             try:
+                ready = False
                 for _ in range(50):
                     try:
                         if json.loads(opener.open(f'http://127.0.0.1:{port}/api/health', timeout=2).read())['ok']:
+                            ready = True
                             break
                     except Exception:
                         time.sleep(0.05)
+                if not ready:
+                    raise RuntimeError('Local benchmark uvicorn server failed to become healthy')
 
                 page_url = f'http://127.0.0.1:{port}/api/searches/{big_id}?page=1'
                 t0 = time.perf_counter()
@@ -313,6 +462,8 @@ def benchmark_end_to_end() -> None:
                 server.should_exit = True
                 srv_thread.join(timeout=5)
 
+            benchmark_parser()
+            benchmark_fare_index()
             benchmark_search_queue(default_p, 'Default 7d queue')
             bosnia_p = {
                 'origins': ['MXP', 'LIN', 'BGY'],

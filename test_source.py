@@ -1,9 +1,11 @@
-﻿import copy,datetime as dt,email.utils,json,time,unittest
+﻿import base64,copy,datetime as dt,email.utils,json,time,unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 import app
 from flight_source import (
+    MultiAirportQuery,
     OUTCOME_CALLBACK_ERROR,
     OUTCOME_CONFIRMED_EMPTY,
     OUTCOME_INCOMPLETE_PAGE,
@@ -13,6 +15,9 @@ from flight_source import (
     OUTCOME_UNPRICED_FLIGHTS,
     OUTCOME_VERIFIED_OFFERS,
     SourceResponseError,
+    _encode_varint,
+    _no_results_marker,
+    create_multi_query,
     parse_flights,
     parse_flights_outcome,
 )
@@ -329,5 +334,114 @@ class SourceTests(unittest.TestCase):
    app.run_task(sid,0,task)
    custom_parse.assert_called_once_with('<html>custom</html>')
   self.assertEqual(app.load_meta(sid)['status'],'complete')
+
+ def test_create_multi_query_validation_normalization_and_url_encoding(self):
+  # Single 1x1 leg stays byte-for-byte identical to fast_flights.create_query even with whitespace/case/dupes.
+  q1=create_multi_query([('2026-11-14',(' vce ','VCE'),('bcn',))],roundtrip=False)
+  ref=app.create_query(
+   flights=[app.FlightQuery(date='2026-11-14',from_airport='VCE',to_airport='BCN')],
+   currency='EUR',language='en',trip='one-way',hide_separate_and_self_transfer=True,
+  )
+  self.assertEqual(q1.params()['tfs'],ref.params()['tfs'])
+  # Multi-airport URL percent-encodes +, /, and = so Google never decodes + as a space.
+  crafted=MultiAirportQuery(tfs='ab+cd/ef==',language='en',currency='EUR')
+  self.assertNotIn('+',crafted.url())
+  self.assertIn('%2B',crafted.url())
+  self.assertEqual(parse_qs(urlsplit(crafted.url()).query)['tfs'][0],'ab+cd/ef==')
+  # Normalization & deduplication for multi-airport legs.
+  qm=create_multi_query([('2026-11-14',(' mxp ','lin','MXP'),('sjj','omo'))],roundtrip=False)
+  qm_clean=create_multi_query([('2026-11-14',('MXP','LIN'),('SJJ','OMO'))],roundtrip=False)
+  self.assertEqual(qm.tfs,qm_clean.tfs)
+  self.assertEqual(parse_qs(urlsplit(qm.url()).query)['tfs'][0],qm.tfs)
+  # Invalid inputs rejected cleanly.
+  for bad_legs in ([], [('2026-11-14',(),('BCN',))], [('2026-11-14',('VCE',),())], [('2026-11-14',('BAD1',),('BCN',))], [('2026-02-30',('VCE',),('BCN',))]):
+   with self.subTest(bad_legs=bad_legs),self.assertRaises(ValueError):
+    create_multi_query(bad_legs)
+  with self.assertRaises(ValueError):
+   _encode_varint(-1)
+  with self.assertRaises(ValueError):
+   _encode_varint(True)
+
+ def test_callback_variants_reordered_properties_function_data_and_leading_error_status(self):
+  fg_json=json.dumps(payload('flight-groups'))
+  # Reordered properties without CSS class.
+  reordered=f'<html><script>AF_initDataCallback({{hash: "5", key: "ds:1", data:{fg_json}, sideChannel: {{}}}});</script></html>'
+  self.assertEqual({x.price for x in parse_flights(reordered)},{338,189})
+  # data: function(){return [...]} callback shape.
+  fn_wrapped=f'<html><script class="ds:1">AF_initDataCallback({{key:"ds:1",data:function(){{return {fg_json}}},sideChannel:{{}}}});</script></html>'
+  self.assertEqual({x.price for x in parse_flights(fn_wrapped)},{338,189})
+  # errorHasStatus: true BEFORE data: must still be detected as OUTCOME_CALLBACK_ERROR.
+  leading_err=f'<html><script class="ds:1">AF_initDataCallback({{key:"ds:1",errorHasStatus:true,data:{json.dumps(payload("no-results"))},sideChannel:{{}}}});</script></html>'
+  r_err=parse_flights_outcome(leading_err,expected_origin='TSF',expected_destination='BCN',expected_date='2026-11-14')
+  self.assertEqual(r_err.outcome,OUTCOME_CALLBACK_ERROR)
+  # Earlier string property containing "data:" must not hijack extraction.
+  tricky=f'<html><script class="ds:1">AF_initDataCallback({{key:"ds:1",hash:"meta data: fake",data:{fg_json},sideChannel:{{}}}});</script></html>'
+  self.assertEqual({x.price for x in parse_flights(tricky)},{338,189})
+
+ def test_extract_codes_ignores_three_letter_display_names(self):
+  data=payload('no-results-without-suggestions')
+  data[1]=[[[[['',0],'Rio']],[[['',0],'Air']]]]
+  res=parse_flights_outcome(html(data),expected_origin='RIO',expected_destination='AIR',expected_date='2026-11-14')
+  self.assertEqual(res.outcome,OUTCOME_UNKNOWN_SCHEMA)
+  self.assertFalse(res.confirmed_empty)
+  # Valid codes with 3-letter names only match the actual IATA codes, never the display names.
+  data2=payload('no-results-without-suggestions')
+  data2[1]=[[[[['BGY',0],'Rio']],[[['BGA',0],'Air']]]]
+  r_mismatch=parse_flights_outcome(html(data2),expected_origin='RIO',expected_destination='AIR',expected_date='2026-11-14')
+  self.assertEqual(r_mismatch.outcome,OUTCOME_UNKNOWN_SCHEMA)
+  self.assertEqual(r_mismatch.diagnostic.code,'route_mismatch')
+  r_match=parse_flights_outcome(html(data2),expected_origin='BGY',expected_destination='BGA',expected_date='2026-11-14')
+  self.assertEqual(r_match.outcome,OUTCOME_CONFIRMED_EMPTY)
+
+ def test_shifted_flight_group_with_null_slot_zero_is_not_confirmed_empty(self):
+  data=payload('flight-groups')
+  data[2]=[None,[data[2][0][0]]]
+  data[3]=None
+  res=parse_flights_outcome(html(data),expected_origin='VCE',expected_destination='BCN',expected_date='2026-11-14')
+  self.assertEqual(res.outcome,OUTCOME_UNKNOWN_SCHEMA)
+  self.assertEqual(res.diagnostic.code,'unknown_flight_group')
+  self.assertFalse(res.confirmed_empty)
+
+ def test_no_results_marker_urlsafe_base64_and_deep_nesting(self):
+  # Craft payload whose base64 encoding uses URL-safe '-' and '_'.
+  raw=b'\xfb\xffnoresults|agg|nearby'
+  urlsafe_tok=base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+  self.assertTrue('-' in urlsafe_tok or '_' in urlsafe_tok)
+  data=payload('no-results')
+  data[6]=[urlsafe_tok]
+  res=parse_flights_outcome(html(data),expected_origin='TSF',expected_destination='BCN',expected_date='2026-11-14')
+  self.assertEqual(res.outcome,OUTCOME_CONFIRMED_EMPTY)
+  self.assertEqual(res.diagnostic.code,'confirmed_empty_marker')
+  # Deeply nested list returns False safely without RecursionError.
+  nested='bm9yZXN1bHRzfA=='
+  for _ in range(30):
+   nested=[nested]
+  self.assertFalse(_no_results_marker(nested))
+
+ def test_italian_consent_deterministic_set_keys_carbon_guard_and_none_html(self):
+  r_it=parse_flights_outcome('<html><body>Prima di continuare su Google</body></html>')
+  self.assertEqual(r_it.outcome,OUTCOME_RESTRICTION)
+  self.assertEqual(r_it.diagnostic.code,'consent_required')
+  r_none=parse_flights_outcome(None)
+  self.assertEqual(r_none.outcome,OUTCOME_INCOMPLETE_PAGE)
+  # Unordered sets produce deterministic sorted diagnostic keys.
+  r_set=parse_flights_outcome(
+   html(payload('flight-groups')),
+   expected_origins={'vce','tsf','bgy'},
+   expected_destinations={'bcn','mad'},
+   expected_date='2026-11-14',
+  )
+  self.assertEqual(r_set.outcome,OUTCOME_VERIFIED_OFFERS)
+  self.assertEqual(r_set.diagnostic.key,('BGY,TSF,VCE','BCN,MAD','2026-11-14',''))
+  # Non-int carbon extras are coerced to None; blank airline strings are stripped.
+  data=payload('flight-groups')
+  data[2][0][0][0][1]=['Ryanair','  ','']
+  data[2][0][0][0][22][7]=['unexpected']
+  data[2][0][0][0][22][8]='bad'
+  flights=parse_flights(html(data))
+  fr=next(f for f in flights if f.price==338)
+  self.assertEqual(fr.airlines,['Ryanair'])
+  self.assertIsNone(fr.carbon.emission)
+  self.assertIsNone(fr.carbon.typical_on_route)
 
 if __name__=='__main__':unittest.main()

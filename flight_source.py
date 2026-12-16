@@ -12,6 +12,7 @@ import datetime as dt
 import json
 import logging
 import re
+from urllib.parse import urlencode
 
 from fast_flights import FlightQuery, create_query
 from fast_flights.model import (
@@ -59,7 +60,13 @@ ALL_OUTCOMES = frozenset({
 _RESULT_ONLY_SLOTS = (4, 5, 11, 15, 20, 25, 26, 30)
 _ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 _IATA_RE = re.compile(r'^[A-Z]{3}$')
-_SEARCH_CALLBACK = re.compile(r"""^\s*AF_initDataCallback\(\s*\{\s*key\s*:\s*(['"])ds:1\1\s*,""")
+_SEARCH_CALLBACK = re.compile(
+    r"""^\s*AF_initDataCallback\(\s*\{[^{}\[\]]*?\bkey\s*:\s*(['"])ds:1\1\s*[,}]"""
+)
+_DATA_SLOT_RE = re.compile(
+    r"""[{,]\s*(?:(['"])data\1|data)\s*:\s*(?:function\s*\(\s*\)\s*\{\s*return\s+)?"""
+)
+_ERROR_STATUS_RE = re.compile(r'\berrorHasStatus\s*:\s*true\b')
 
 
 @dataclass(frozen=True)
@@ -114,6 +121,8 @@ class SourceParseResult:
 
 
 def _encode_varint(value: int) -> bytes:
+    if type(value) is not int or value < 0:
+        raise ValueError('varint value must be a non-negative int')
     out = bytearray()
     while value > 0x7F:
         out.append((value & 0x7F) | 0x80)
@@ -124,6 +133,33 @@ def _encode_varint(value: int) -> bytes:
 
 def _encode_ld_field(field_number: int, payload_bytes: bytes) -> bytes:
     return _encode_varint((field_number << 3) | 2) + _encode_varint(len(payload_bytes)) + payload_bytes
+
+
+def _normalize_query_codes(codes, label: str) -> tuple[str, ...]:
+    if not isinstance(codes, (list, tuple)) or not codes:
+        raise ValueError(f'{label} must be a non-empty sequence of IATA codes')
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in codes:
+        if not isinstance(raw, str):
+            raise ValueError(f'Invalid {label} IATA code: {raw!r}')
+        code = raw.strip().upper()
+        if not _IATA_RE.fullmatch(code):
+            raise ValueError(f'Invalid {label} IATA code: {raw!r}')
+        if code not in seen:
+            seen.add(code)
+            normalized.append(code)
+    return tuple(normalized)
+
+
+def _normalize_query_date(day: str) -> str:
+    if not isinstance(day, str):
+        raise ValueError(f'Invalid flight date: {day!r}')
+    text = day.strip()
+    if not _ISO_DATE_RE.fullmatch(text):
+        raise ValueError(f'Invalid flight date: {day!r}')
+    dt.date.fromisoformat(text)
+    return text
 
 
 @dataclass(frozen=True)
@@ -138,10 +174,7 @@ class MultiAirportQuery:
         return {'tfs': self.tfs, 'hl': self.language, 'curr': self.currency}
 
     def url(self) -> str:
-        return (
-            f'https://www.google.com/travel/flights/search?tfs={self.tfs}'
-            f'&hl={self.language}&curr={self.currency}'
-        )
+        return f'https://www.google.com/travel/flights/search?{urlencode(self.params())}'
 
 
 def create_multi_query(
@@ -157,8 +190,23 @@ def create_multi_query(
     Delegates directly to `fast_flights.create_query` for 1x1 legs so single-pair
     `tfs` strings remain byte-for-byte identical across tests and cache keys.
     """
-    if all(len(origs) == 1 and len(dests) == 1 for _, origs, dests in legs):
-        ff_legs = [FlightQuery(date=day, from_airport=origs[0], to_airport=dests[0]) for day, origs, dests in legs]
+    if not legs:
+        raise ValueError('legs must be non-empty')
+
+    normalized_legs = [
+        (
+            _normalize_query_date(day),
+            _normalize_query_codes(origs, 'origin'),
+            _normalize_query_codes(dests, 'destination'),
+        )
+        for day, origs, dests in legs
+    ]
+
+    if all(len(origs) == 1 and len(dests) == 1 for _, origs, dests in normalized_legs):
+        ff_legs = [
+            FlightQuery(date=day, from_airport=origs[0], to_airport=dests[0])
+            for day, origs, dests in normalized_legs
+        ]
         return create_query(
             flights=ff_legs,
             currency=currency,
@@ -168,7 +216,7 @@ def create_multi_query(
         )
 
     leg_payloads: list[bytes] = []
-    for day, origs, dests in legs:
+    for day, origs, dests in normalized_legs:
         parts = [PbFlightData(date=day).SerializeToString()]
         for code in origs:
             parts.append(_encode_ld_field(13, PbAirport(airport=code).SerializeToString()))
@@ -242,13 +290,19 @@ class _RecordDecodeError(ValueError):
         self.field = field
 
 
-def _no_results_marker(value):
-    if isinstance(value, list):
-        return any(_no_results_marker(item) for item in value)
-    if not isinstance(value, str) or len(value) > 10000:
+def _no_results_marker(value, depth: int = 0) -> bool:
+    if depth > 16:
         return False
+    if isinstance(value, list):
+        return any(_no_results_marker(item, depth + 1) for item in value)
+    if not isinstance(value, str) or not value or len(value) > 10000:
+        return False
+    padded = value + '=' * (-len(value) % 4)
     try:
-        raw = base64.b64decode(value + '=' * (-len(value) % 4), validate=True)
+        if '-' in padded or '_' in padded:
+            raw = base64.b64decode(padded, altchars=b'-_', validate=True)
+        else:
+            raw = base64.b64decode(padded, validate=True)
     except (ValueError, TypeError):
         return False
     return b'noresults|' in raw
@@ -272,19 +326,29 @@ def _extract_codes_from_node(node, out: set[str], depth: int = 0) -> None:
         return
     if isinstance(node, str):
         code = node.strip().upper()
-        if _IATA_RE.match(code):
+        if _IATA_RE.fullmatch(code):
             out.add(code)
         return
     if isinstance(node, list):
-        # Airport tuple form like ["BGY", 0] inside [["BGY", 0], "Airport Name"].
+        # Airport tuple form like ["BGY", 0] (or malformed ["", 0]): check only slot 0
+        # so trailing metadata or display labels are never misclassified as IATA codes.
         if (
             len(node) >= 2
             and isinstance(node[0], str)
-            and _IATA_RE.match(node[0].strip().upper())
-            and isinstance(node[1], int)
-            and not isinstance(node[1], bool)
+            and type(node[1]) is int
         ):
-            out.add(node[0].strip().upper())
+            code = node[0].strip().upper()
+            if _IATA_RE.fullmatch(code):
+                out.add(code)
+            return
+        # Labeled airport entry like [["BGY", 0], "Airport Name"]: inspect only the
+        # code specification at slot 0 so 3-letter city/airport names (e.g. "Rio") never match.
+        if (
+            len(node) >= 2
+            and isinstance(node[0], list)
+            and isinstance(node[1], str)
+        ):
+            _extract_codes_from_node(node[0], out, depth + 1)
             return
         for item in node:
             _extract_codes_from_node(item, out, depth + 1)
@@ -331,6 +395,17 @@ def _extract_route_legs(routes) -> list[tuple[set[str], set[str], str | None]] |
             return None
         extracted.append((orig_codes, dest_codes, _extract_date_from_leg(leg)))
     return extracted
+
+
+def _format_expected_label(single: str | None, multi) -> str:
+    if single:
+        return single.strip().upper()
+    if not multi:
+        return ''
+    items = [str(c).strip().upper() for c in multi if c and str(c).strip()]
+    if isinstance(multi, (set, frozenset)):
+        items.sort()
+    return ','.join(items)
 
 
 def _normalize_expected_codes(single: str | None, multi) -> frozenset[str] | None:
@@ -527,13 +602,13 @@ def _decode_record_classified(record):
     if raw_airlines is None:
         airlines = []
     elif isinstance(raw_airlines, list):
-        airlines = [str(name) for name in raw_airlines if name is not None]
+        airlines = [text for name in raw_airlines if name is not None and (text := str(name).strip())]
     else:
         raise _RecordDecodeError('invalid_airlines_list', 'record[0][1]')
 
     extras = flight[22] if len(flight) > 22 and isinstance(flight[22], list) else None
-    carbon_emission = extras[7] if extras and len(extras) > 7 else None
-    typical_carbon = extras[8] if extras and len(extras) > 8 else None
+    carbon_emission = extras[7] if extras and len(extras) > 7 and type(extras[7]) is int else None
+    typical_carbon = extras[8] if extras and len(extras) > 8 and type(extras[8]) is int else None
 
     return (
         'priced',
@@ -578,6 +653,31 @@ def _flight_matches_expected(
     return True
 
 
+def _flight_dedup_key(flight_obj: Flights) -> tuple:
+    return (
+        flight_obj.type,
+        flight_obj.price,
+        tuple(flight_obj.airlines),
+        tuple(
+            (
+                seg.from_airport.code,
+                seg.from_airport.name,
+                seg.to_airport.code,
+                seg.to_airport.name,
+                seg.departure.date,
+                seg.departure.time,
+                seg.arrival.date,
+                seg.arrival.time,
+                seg.duration,
+                seg.plane_type,
+            )
+            for seg in flight_obj.flights
+        ),
+        flight_obj.carbon.emission,
+        flight_obj.carbon.typical_on_route,
+    )
+
+
 def parse_flights_outcome(
     html: str,
     *,
@@ -590,10 +690,11 @@ def parse_flights_outcome(
     attempt: int = 1,
 ) -> SourceParseResult:
     """Parse Google Flights HTML into a classified, structured SourceParseResult."""
+    html = '' if html is None else html
     exp_origs = _normalize_expected_codes(expected_origin, expected_origins)
     exp_dests = _normalize_expected_codes(expected_destination, expected_destinations)
-    orig_label = expected_origin or (','.join(expected_origins) if expected_origins else '')
-    dest_label = expected_destination or (','.join(expected_destinations) if expected_destinations else '')
+    orig_label = _format_expected_label(expected_origin, expected_origins)
+    dest_label = _format_expected_label(expected_destination, expected_destinations)
     key = (
         (orig_label, dest_label, expected_date or '', expected_return_date or '')
         if (orig_label or dest_label or expected_date or expected_return_date)
@@ -628,7 +729,14 @@ def parse_flights_outcome(
             return SourceParseResult(outcome=OUTCOME_RESTRICTION, flights=[], diagnostic=diag, route_verified=False)
         if (
             document.css_first('form[action*="consent.google"]')
-            or any(marker in page_text for marker in ('before you continue to google', 'consent required'))
+            or any(
+                marker in page_text
+                for marker in (
+                    'before you continue to google',
+                    'prima di continuare su google',
+                    'consent required',
+                )
+            )
         ):
             diag = SourceDiagnostic(
                 outcome=OUTCOME_RESTRICTION,
@@ -660,7 +768,7 @@ def parse_flights_outcome(
         return SourceParseResult(outcome=OUTCOME_UNKNOWN_SCHEMA, flights=[], diagnostic=diag, route_verified=False)
 
     script_text = script.text()
-    match = re.search(r'\bdata\s*:', script_text)
+    match = _DATA_SLOT_RE.search(script_text)
     if not match:
         diag = SourceDiagnostic(
             outcome=OUTCOME_UNKNOWN_SCHEMA,
@@ -687,7 +795,7 @@ def parse_flights_outcome(
         )
         return SourceParseResult(outcome=OUTCOME_UNKNOWN_SCHEMA, flights=[], diagnostic=diag, route_verified=False)
 
-    if re.search(r'\berrorHasStatus\s*:\s*true\b', data[end:]):
+    if _ERROR_STATUS_RE.search(script_text[:match.start()]) or _ERROR_STATUS_RE.search(data[end:]):
         logger.warning('Google Flights callback error: code=callback_error, key=%s, attempt=%d', key, attempt)
         diag = SourceDiagnostic(
             outcome=OUTCOME_CALLBACK_ERROR,
@@ -738,7 +846,7 @@ def parse_flights_outcome(
     unreadable_count = 0
     error_fields: list[str] = []
     first_error_code: str | None = None
-    unique_matched: dict[str, Flights] = {}
+    unique_matched: dict[tuple, Flights] = {}
     matched_unpriced = 0
     unpriced_pairs: set[tuple[str, str]] = set()
     mismatched_flights = 0
@@ -747,8 +855,10 @@ def parse_flights_outcome(
         group = payload[group_idx]
         if group is None:
             continue
-        if not isinstance(group, list) or (
-            group and group[0] is not None and not isinstance(group[0], list)
+        if (
+            not isinstance(group, list)
+            or (group and group[0] is not None and not isinstance(group[0], list))
+            or (group and group[0] is None and any(item is not None for item in group[1:]))
         ):
             unreadable_count += 1
             if first_error_code is None:
@@ -787,7 +897,7 @@ def parse_flights_outcome(
                 flight_obj = decoded[1]
                 route_meta = decoded[2]
                 if _flight_matches_expected(route_meta, exp_origs, exp_dests, expected_date):
-                    unique_matched.setdefault(repr(flight_obj), flight_obj)
+                    unique_matched.setdefault(_flight_dedup_key(flight_obj), flight_obj)
                 else:
                     mismatched_flights += 1
 
@@ -912,7 +1022,8 @@ def parse_flights_outcome(
             route_verified=False,
         )
 
-    if known_group or _no_results_marker(payload[6]) or _empty_search_without_suggestions(payload):
+    has_no_results_marker = (not known_group) and _no_results_marker(payload[6])
+    if known_group or has_no_results_marker or _empty_search_without_suggestions(payload):
         if not route_verified:
             diag = SourceDiagnostic(
                 outcome=OUTCOME_UNKNOWN_SCHEMA,
@@ -933,7 +1044,7 @@ def parse_flights_outcome(
             'confirmed_empty_group'
             if known_group
             else 'confirmed_empty_marker'
-            if _no_results_marker(payload[6])
+            if has_no_results_marker
             else 'confirmed_empty_envelope'
         )
         diag = SourceDiagnostic(

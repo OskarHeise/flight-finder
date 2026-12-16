@@ -87,3 +87,152 @@ class RankingTests(unittest.TestCase):
         states = [app.compare_arrival_departure(a, b) for a, b in product(times, repeat=2)]
         self.assertEqual(idx.uncertain_excluded, states.count('uncertain'))
         self.assertEqual(idx.total_results, states.count('valid'))
+
+    def test_multi_chunk_fenwick_tie_seek_matches_exhaustive(self):
+        # Overlapping arrival triggers Fenwick power-of-2 chunk splitting so multiple runs
+        # share the exact same (price, order) and exercise k-way selection in _seek().
+        p = dict(origins=['VCE'], destinations=['BCN'], start='2027-01-01', end='2027-01-01',
+                 min=1, max=1, roundtrip=True, openjaw=False, alternate=False)
+        d1 = dt.date(2027, 1, 1).toordinal()
+        d2 = dt.date(2027, 1, 2).toordinal()
+        rows = [
+            CompactOffer(1, 'oneway', 'VCE', 'BCN', '2027-01-01', d1, '', 50.0, 0,
+                         'out-overlap-a', 'VCE', 'BCN', '2027-01-01T23:00', '2027-01-02T01:00', ''),
+            CompactOffer(2, 'oneway', 'VCE', 'BCN', '2027-01-01', d1, '', 50.0, 0,
+                         'out-overlap-b', 'VCE', 'BCN', '2027-01-01T23:30', '2027-01-02T02:15', ''),
+        ]
+        # 600 return flights across the whole day with mostly tied prices (50.0) plus cheaper (40.0) and pricier (60.0)
+        rng = random.Random(42)
+        for i in range(600):
+            minute = (i * 2) % 1440
+            dep_str = f'2027-01-02T{minute // 60:02d}:{minute % 60:02d}'
+            price = rng.choice([40.0, 50.0, 50.0, 50.0, 60.0])
+            rows.append(
+                CompactOffer(i + 3, 'oneway', 'BCN', 'VCE', '2027-01-02', d2, '', price, 0,
+                             f'ret-{i:04d}', 'BCN', 'VCE', dep_str, dep_str, '')
+            )
+        index = build_index(p, rows, False, app.local_to_utc_interval)
+        self.assertGreater(len(index.runs), 4)
+        # Exhaustive reference via full page(0, total)
+        full = index.page(0, index.total_results)
+        self.assertEqual(len(full), index.total_results)
+        self.assertEqual(full, sorted(full))
+        for offset in (0, 1, 128, 129, 130, 200, 350, 500, index.total_results // 2,
+                       index.total_results - 17, index.total_results - 1, index.total_results):
+            with self.subTest(offset=offset):
+                self.assertEqual(index.page(offset, 13), full[offset:offset + 13])
+
+    def test_negative_offset_zero_limit_and_empty_index(self):
+        p = dict(origins=['VCE'], destinations=['BCN'], start='2027-01-01', end='2027-01-01',
+                 min=1, max=1, roundtrip=True)
+        empty = build_index(p, [], False, app.local_to_utc_interval)
+        self.assertEqual(empty.total_results, 0)
+        self.assertIsNone(empty.best_price)
+        self.assertEqual(empty.page(0, 5), [])
+        with self.assertRaises(ValueError):
+            empty.page(-1, 5)
+
+        d1 = dt.date(2027, 1, 1).toordinal()
+        d2 = dt.date(2027, 1, 2).toordinal()
+        rows = [
+            CompactOffer(1, 'oneway', 'VCE', 'BCN', '2027-01-01', d1, '', 30, 0, 'a', 'VCE', 'BCN',
+                         '2027-01-01T09:00', '2027-01-01T11:00', ''),
+            CompactOffer(2, 'oneway', 'BCN', 'VCE', '2027-01-02', d2, '', 40, 0, 'b', 'BCN', 'VCE',
+                         '2027-01-02T09:00', '2027-01-02T11:00', ''),
+        ]
+        idx = build_index(p, rows, False, app.local_to_utc_interval)
+        self.assertEqual(idx.page(0, 0), [])
+        self.assertEqual(idx.page(0, -3), [])
+        with self.assertRaises(ValueError):
+            idx.page(-1, 5)
+
+    def test_min_turnaround_zero_min_stay_and_self_route_guard(self):
+        # 1. Exact min_turnaround_seconds boundary + DST-ambiguous turnaround uncertainty
+        p = dict(origins=['VCE'], destinations=['BCN'], start='2027-01-01', end='2027-01-01',
+                 min=0, max=0, roundtrip=True, openjaw=False, alternate=False)
+        d1 = dt.date(2027, 1, 1).toordinal()
+        times = {
+            'arr_exact': (1000, 1000),
+            'arr_ambig': (1000, 4600),
+            'dep_too_early': (4599, 4599),  # arr_exact + 3599 (< 3600)
+            'dep_exact': (4600, 4600),      # arr_exact + 3600 (== 3600 -> valid)
+            'dep_ambig_mid': (5000, 5000),  # between arr_ambig[0]+3600=4600 and arr_ambig[1]+3600=8200 -> uncertain
+            'dep_after_ambig': (8200, 8200),
+        }
+        rows = [
+            CompactOffer(1, 'oneway', 'VCE', 'BCN', '2027-01-01', d1, '', 30, 0, 'out1',
+                         'VCE', 'BCN', 't', 'arr_exact', ''),
+            CompactOffer(2, 'oneway', 'BCN', 'VCE', '2027-01-01', d1, '', 40, 0, 'ret1',
+                         'BCN', 'VCE', 'dep_too_early', 't', ''),
+            CompactOffer(3, 'oneway', 'BCN', 'VCE', '2027-01-01', d1, '', 45, 0, 'ret2',
+                         'BCN', 'VCE', 'dep_exact', 't', ''),
+        ]
+        # min=0 must NOT be overwritten to 1: same-day return pairs cleanly.
+        idx_no_buf = build_index(p, rows, False, lambda _, k: times[k])
+        self.assertEqual(idx_no_buf.total_results, 2)
+        idx_buf = build_index(p, rows, False, lambda _, k: times[k], min_turnaround_seconds=3600)
+        self.assertEqual(idx_buf.total_results, 1)
+        self.assertEqual(idx_buf.best_price, 75.0)
+        self.assertEqual(idx_buf.uncertain_excluded, 0)
+
+        # Ambiguous arrival with turnaround buffer: dep_ambig_mid is uncertain, dep_after_ambig is valid.
+        rows_ambig = [
+            CompactOffer(10, 'oneway', 'VCE', 'BCN', '2027-01-01', d1, '', 30, 0, 'out_a',
+                         'VCE', 'BCN', 't', 'arr_ambig', ''),
+            CompactOffer(11, 'oneway', 'BCN', 'VCE', '2027-01-01', d1, '', 40, 0, 'ret_early',
+                         'BCN', 'VCE', 'dep_too_early', 't', ''),
+            CompactOffer(12, 'oneway', 'BCN', 'VCE', '2027-01-01', d1, '', 42, 0, 'ret_mid',
+                         'BCN', 'VCE', 'dep_ambig_mid', 't', ''),
+            CompactOffer(13, 'oneway', 'BCN', 'VCE', '2027-01-01', d1, '', 50, 0, 'ret_late',
+                         'BCN', 'VCE', 'dep_after_ambig', 't', ''),
+        ]
+        idx_ambig = build_index(p, rows_ambig, False, lambda _, k: times[k], min_turnaround_seconds=3600)
+        self.assertEqual(idx_ambig.total_results, 1)
+        self.assertEqual(idx_ambig.best_price, 80.0)
+        self.assertEqual(idx_ambig.uncertain_excluded, 1)
+
+        with self.assertRaises(ValueError):
+            build_index(p, [], False, app.local_to_utc_interval, min_turnaround_seconds=-1)
+
+        # 2. Overlapping origins/destinations must ignore degenerate origin == destination outbound offers.
+        p_overlap = dict(origins=['VCE', 'BCN'], destinations=['VCE', 'BCN'],
+                         start='2027-01-01', end='2027-01-01', min=1, max=1,
+                         roundtrip=True, openjaw=True, alternate=True)
+        d2 = dt.date(2027, 1, 2).toordinal()
+        overlap_rows = [
+            CompactOffer(1, 'oneway', 'VCE', 'VCE', '2027-01-01', d1, '', 10, 0, 'self-out',
+                         'VCE', 'VCE', '2027-01-01T08:00', '2027-01-01T09:00', ''),
+            CompactOffer(2, 'oneway', 'BCN', 'VCE', '2027-01-02', d2, '', 40, 0, 'valid-ret',
+                         'BCN', 'VCE', '2027-01-02T10:00', '2027-01-02T12:00', ''),
+        ]
+        idx_overlap = build_index(p_overlap, overlap_rows, False, app.local_to_utc_interval)
+        self.assertEqual(idx_overlap.total_results, 0)
+
+    def test_tail_trimmed_heap_matches_exhaustive_on_many_runs(self):
+        p = dict(origins=['VCE'], destinations=['BCN'], start='2027-01-01', end='2027-01-01',
+                 min=1, max=1, roundtrip=True)
+        d1 = dt.date(2027, 1, 1).toordinal()
+        d2 = dt.date(2027, 1, 2).toordinal()
+        rng = random.Random(1337)
+        rows = []
+        rid = 1
+        for i in range(250):
+            rows.append(
+                CompactOffer(rid, 'oneway', 'VCE', 'BCN', '2027-01-01', d1, '',
+                             20 + rng.randrange(40), 0, f'o-{i:04d}', 'VCE', 'BCN',
+                             '2027-01-01T08:00', '2027-01-01T10:00', '')
+            )
+            rid += 1
+        for j in range(12):
+            rows.append(
+                CompactOffer(rid, 'oneway', 'BCN', 'VCE', '2027-01-02', d2, '',
+                             15 + rng.randrange(30), 0, f'r-{j:04d}', 'BCN', 'VCE',
+                             '2027-01-02T09:00', '2027-01-02T11:00', '')
+            )
+            rid += 1
+        idx = build_index(p, rows, False, app.local_to_utc_interval)
+        self.assertEqual(idx.total_results, 250 * 12)
+        full = idx.page(0, idx.total_results)
+        for offset in (129, 250, 1000, 1500, 2990, 2999):
+            with self.subTest(offset=offset):
+                self.assertEqual(idx.page(offset, 7), full[offset:offset + 7])
