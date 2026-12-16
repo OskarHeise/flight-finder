@@ -101,7 +101,6 @@ button:disabled, input:disabled, select:disabled { cursor: default; opacity: .58
   white-space: nowrap;
 }
 .brand img { width: 36px; height: 36px; }
-.brand:hover img { transform: translate(2px, -2px) rotate(5deg); }
 .header-inner nav { display: flex; gap: 26px; }
 .header-inner nav a {
   padding: 8px 0;
@@ -560,6 +559,7 @@ summary:hover { text-decoration: underline; }
 #editTrip { flex: none; }
 #editTrip .icon, #refreshPrices .icon { width: 16px; height: 16px; }
 .status-line #refreshPrices { color: var(--accent-hover); }
+#refreshPrices[aria-busy="true"] { cursor: progress; }
 .results-trip { margin: 4px 0 0; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
 #historyToggle {
   gap: 8px;
@@ -573,7 +573,7 @@ summary:hover { text-decoration: underline; }
 #historyToggle .icon { width: 19px; height: 19px; color: var(--ink); stroke-width: 1.9; }
 .history-panel {
   position: fixed;
-  inset: 64px max(16px, (100% - 1220px) / 2) auto auto;
+  inset: 64px max(32px, (100% - 1220px) / 2) auto auto;
   width: min(390px, 100% - 32px);
   max-height: min(70dvh, 590px);
   margin: 0;
@@ -585,21 +585,45 @@ summary:hover { text-decoration: underline; }
   overscroll-behavior: contain;
   transform-origin: 95% top;
 }
+.history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.popover-title {
+  margin: 0;
+  font: 740 20px/1.2 var(--heading);
+  letter-spacing: -.02em;
+}
+.history-close {
+  padding: 4px;
+  min-width: 32px;
+  min-height: 32px;
+  color: var(--muted);
+}
+.history-close:hover { color: var(--ink); }
+.history-close .icon { width: 18px; height: 18px; }
 .history-list { display: grid; gap: 8px; margin-top: 10px; }
 
 .history-row {
+  position: relative;
   display: grid;
   gap: 2px;
   text-align: left;
   min-width: 0;
   background: var(--panel);
   border: 1px solid var(--border);
+  border-left: 3px solid #9aa9bc;
   border-radius: 8px;
   padding: 8px 10px;
   color: var(--ink);
   overflow-wrap: anywhere;
 }
-.history-row:hover, .history-row[aria-current="true"] { border-color: var(--ink); background: var(--soft); }
+.history-row[data-status="complete"] { border-left-color: #108060; }
+.history-row[data-status="running"] { border-left-color: var(--accent); }
+.history-row[data-status="blocked"] { border-left-color: #c26a0a; }
+.history-row:hover, .history-row[aria-current="true"] { border-color: var(--ink); border-left-color: var(--ink); background: var(--soft); }
 .history-row small { color: var(--muted); font-size: 12px; }
 #historyMessage:empty { display: none; }
 
@@ -628,7 +652,22 @@ summary:hover { text-decoration: underline; }
 }
 .reuse-prompt span { flex: 1 1 240px; }
 .reuse-prompt button { color: var(--accent-hover); }
-#priceChange:not(:empty) { margin-top: 4px; }
+#priceChange:not(:empty) {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  width: fit-content;
+  max-width: 100%;
+  background: #ffffffc8;
+  color: var(--muted);
+}
+#priceChange[data-trend="down"] { background: #e3f7ee; color: #0a6347; }
+#priceChange[data-trend="up"] { background: #fff0f2; color: #901c33; }
+#priceChange[data-trend="same"] { background: #ffffffd6; color: var(--muted); border: 1px solid #c5dff5; }
 #status { padding-left: 14px; position: relative; }
 #status::before { content: ""; position: absolute; top: .55em; left: 0; width: 7px; height: 7px; background: #8997a9; border-radius: 50%; }
 .search-progress[data-state="complete"] #status::before { background: #108060; }
@@ -638,6 +677,15 @@ progress { display: block; appearance: none; width: 100%; height: 6px; border: 0
 progress::-webkit-progress-bar { background: var(--border); }
 progress::-webkit-progress-value { background: var(--accent); border-radius: inherit; }
 progress::-moz-progress-bar { background: var(--accent); }
+.search-progress[data-state="complete"] progress { accent-color: #108060; }
+.search-progress[data-state="complete"] progress::-webkit-progress-value { background: #108060; }
+.search-progress[data-state="complete"] progress::-moz-progress-bar { background: #108060; }
+.search-progress[data-state="blocked"] progress { accent-color: #c26a0a; }
+.search-progress[data-state="blocked"] progress::-webkit-progress-value { background: #c26a0a; }
+.search-progress[data-state="blocked"] progress::-moz-progress-bar { background: #c26a0a; }
+.search-progress[data-state="cancelled"] progress, .search-progress[data-state="interrupted"] progress { accent-color: #7588a0; }
+.search-progress[data-state="cancelled"] progress::-webkit-progress-value, .search-progress[data-state="interrupted"] progress::-webkit-progress-value { background: #7588a0; }
+.search-progress[data-state="cancelled"] progress::-moz-progress-bar, .search-progress[data-state="interrupted"] progress::-moz-progress-bar { background: #7588a0; }
 
 .diagnostics { margin-top: 8px; }
 .diagnostics summary { font-size: 12px; }
@@ -696,7 +744,18 @@ progress::-moz-progress-bar { background: var(--accent); }
 .offer-context { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; color: var(--muted); font-size: 12px; }
 .badge { display: inline-block; padding: 3px 7px; border-radius: 5px; background: var(--soft); color: var(--ink); font-size: 12px; font-weight: 700; }
 .offer-split .badge { background: var(--sky); color: var(--ink); }
-.best-badge { color: var(--accent-hover); font-weight: 700; }
+.best-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+}
+.best-badge .icon { width: 13px; height: 13px; stroke-width: 2.4; }
 .offer-dates { font-weight: 700; margin: 7px 0 2px; }
 .offer-airlines { margin: 2px 0 7px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .transfer { display: block; font-size: 12px; font-weight: 600; color: #8c4b03; margin-bottom: 8px; }
@@ -707,6 +766,7 @@ progress::-moz-progress-bar { background: var(--accent); }
 .leg-point strong { display: block; font: 740 23px/1 var(--heading); letter-spacing: -.025em; font-variant-numeric: tabular-nums; }
 .leg-point small { display: block; color: var(--muted); font-size: 12px; }
 .leg-mid { position: relative; color: var(--muted); font-size: 12px; font-weight: 600; text-align: center; text-wrap: balance; }
+.leg-direct { color: #0a6347; font-weight: 700; }
 .leg-mid::after { content: ""; display: block; margin-top: 3px; border-top: 1px dashed #6886ac; }
 .leg-mid .icon { position: absolute; width: 16px; height: 16px; right: -3px; bottom: -7.5px; color: var(--ink); }
 .offer-details { margin-top: 9px; }
@@ -714,6 +774,8 @@ progress::-moz-progress-bar { background: var(--accent); }
 .offer-details > div { padding: 9px 12px; margin-top: 7px; border-radius: 8px; background: var(--control); font-size: 13px; overflow-wrap: anywhere; }
 .offer-details p, .offer-details ul { margin: 5px 0 0; font-size: 12px; color: var(--muted); }
 .offer-details ul { padding-inline-start: 18px; }
+.offer-details li + li { margin-top: 4px; }
+.offer-details .seg-dur { color: var(--ink); font-weight: 600; }
 .offer-buy { display: grid; align-content: center; justify-items: end; gap: 8px; padding: 12px 14px; border-left: 1px dashed var(--border); background: var(--control); }
 .price { text-align: right; font: 740 30px/1.1 var(--heading); letter-spacing: -.045em; white-space: nowrap; }
 .price .from { font: 650 14px var(--body); letter-spacing: 0; }
@@ -794,7 +856,7 @@ progress::-moz-progress-bar { background: var(--accent); }
   .header-inner { min-height: 62px; gap: 20px; }
   #historyToggle span { display: none; }
   #historyToggle { width: 40px; min-height: 40px; padding: 0; }
-  .history-panel { top: 56px; }
+  .history-panel { top: 56px; right: 16px; }
   .brand { font-size: 22px; gap: 5px; }
   .brand img { width: 30px; height: 30px; }
   .hero h1 { font-size: min(6.6vw, 46px); }
@@ -809,6 +871,7 @@ progress::-moz-progress-bar { background: var(--accent); }
 }
 @media (max-width: 620px) {
   .shell { width: calc(100% - 24px); }
+  .history-panel { right: 12px; width: calc(100% - 24px); }
   .header-inner { min-height: 58px; gap: 14px; }
   .brand { font-size: 20px; }
   .header-inner nav { gap: 12px; }
@@ -922,13 +985,14 @@ progress::-moz-progress-bar { background: var(--accent); }
   .hero img { animation: depart .65s var(--ease), cruise 3s .65s ease-in-out; }
   .hero h1 span::after { transform-origin: left center; animation: underline .44s .12s var(--ease) backwards; }
   .brand img, .search-submit .icon, .links .icon, .journey-types::before { transition: transform .24s var(--ease); }
+  .brand:hover img { transform: translate(2px, -2px) rotate(5deg); }
   .journey-types > button { transition: color .15s; }
   .search-submit:hover .icon { transform: translateX(4px); }
   .search-submit:hover:not(:disabled, :active) { box-shadow: 0 5px 0 var(--ink); transform: translateY(-1px); }
   .links a:hover .icon { transform: translate(1px, -1px); }
   .swap:active { transform: translate(-50%, -50%) scale(.91); }
   .date-presets button:active, .secondary:active:not(:disabled) { transform: scale(.97); }
-  .search-submit[aria-busy="true"]::after, #map[aria-busy="true"]::after { animation: spin .8s linear infinite; }
+  .search-submit[aria-busy="true"]::after, #map[aria-busy="true"]::after, #refreshPrices[aria-busy="true"] .icon { animation: spin .8s linear infinite; }
   .history-panel:popover-open { animation: open-history .2s var(--ease); }
   .airport-suggestions, .advanced[open] > :not(summary), .offer-details[open] > :not(summary),
   .search-progress, .empty, .finding, .notice:not(:empty), .error:not(:empty) { animation: reveal .19s var(--ease); }
@@ -963,5 +1027,6 @@ progress::-moz-progress-bar { background: var(--accent); }
   .leaflet-zoom-animated, .leaflet-fade-anim .leaflet-popup { transition: none; }
 }
 @media (forced-colors: active) {
-  .segmented .active, .date-presets .active, .cheapest { outline: 2px solid Highlight; }
+  .segmented .active, .date-presets .active, .cheapest,
+  .route-field:focus-within, .budget-input:focus-within { outline: 2px solid Highlight; }
 }

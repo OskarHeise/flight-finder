@@ -74,6 +74,9 @@
     <symbol id="i-edit" viewBox="0 0 24 24">
       <path d="m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1ZM14 6l4 4"/>
     </symbol>
+    <symbol id="i-close" viewBox="0 0 24 24">
+      <path d="M6 6l12 12M18 6 6 18"/>
+    </symbol>
   </svg>
   <a class="skip-link" href="#ricerca">Salta alla ricerca</a>
   <header class="site-header">
@@ -87,11 +90,16 @@
         <a href="#mappa">Mappa</a>
         <a href="#offerte" id="resultsLink">Risultati</a>
       </nav>
-      <button id="historyToggle" class="secondary" type="button" popovertarget="historyPanel" aria-label="Ricerche recenti">
+      <button id="historyToggle" class="secondary" type="button" popovertarget="historyPanel" aria-label="Ricerche recenti" aria-expanded="false" aria-controls="historyPanel">
         <svg class="icon" aria-hidden="true"><use href="#i-history"/></svg> <span>Ricerche recenti</span>
       </button>
-      <div id="historyPanel" class="history-panel" popover>
-        <h3>Ricerche recenti</h3>
+      <div id="historyPanel" class="history-panel" role="region" aria-labelledby="history-title" popover>
+        <div class="history-head">
+          <p id="history-title" class="popover-title">Ricerche recenti</p>
+          <button id="historyClose" type="button" class="text-btn history-close" popovertarget="historyPanel" popovertargetaction="hide" aria-label="Chiudi ricerche recenti">
+            <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+          </button>
+        </div>
         <div id="history" class="history-list"></div>
         <p id="historyMessage" class="field-help" role="status"></p>
       </div>
@@ -189,8 +197,8 @@
           </details>
           <button id="estimate" type="button" class="text-btn"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>Stima tempi</button>
         </div>
-        <div class="estimate-box">
-          <p id="estimateText" role="status" hidden>Stima di richieste e tempi</p>
+        <div class="estimate-box" aria-live="polite" aria-atomic="true">
+          <p id="estimateText" hidden>Stima di richieste e tempi</p>
           <button type="button" class="text-btn" id="useFast" hidden>Passa alla rapida · solo biglietti separati</button>
         </div>
         <p id="formError" class="error" role="alert"></p>
@@ -230,10 +238,10 @@
           </div>
         </div>
         <div class="map-footer">
-          <label id="radiusControl" class="radius-control" hidden>Raggio <input id="radius" type="range" min="25" max="1500" step="25" value="150"> <output id="radiusText" for="radius">150 km</output></label>
+          <label id="radiusControl" class="radius-control" hidden>Raggio <input id="radius" type="range" min="25" max="1500" step="25" value="150" aria-valuetext="150 km"> <output id="radiusText" for="radius">150 km</output></label>
           <div class="map-settings">
             <svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>
-            <p id="mapHint">Scorri per ingrandire o ridurre la mappa. Disegna un’area per scegliere gli aeroporti.</p>
+            <p id="mapHint" aria-live="polite">Scorri per ingrandire o ridurre la mappa. Disegna un’area per scegliere gli aeroporti.</p>
             <button id="clearArea" type="button" class="text-btn" hidden disabled>Rimuovi area</button>
           </div>
         </div>
@@ -265,7 +273,7 @@
                     title="Ripeti la ricerca su Google Flights e conserva i risultati precedenti"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg> Aggiorna prezzi</button>
           </div>
         </div>
-        <progress aria-label="Avanzamento ricerca" id="progress" max="1" value="0"></progress>
+        <progress aria-label="Avanzamento ricerca" aria-valuetext="0%" id="progress" max="1" value="0"></progress>
         <div id="reusePrompt" class="reuse-prompt" hidden>
           <span id="reuseHint"></span>
           <button type="button" class="secondary" id="use-cache">Usa prezzi salvati</button>

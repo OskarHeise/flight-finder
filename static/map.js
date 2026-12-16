@@ -36,6 +36,7 @@ function loadBasemap(map, visibleAirports, routePoints) {
   const riverStyle = { renderer, interactive: false, color: '#9ddaff', weight: 1, opacity: .85 };
   const land = L.polygon([], landStyle).addTo(map);
   const rivers = L.polyline([], riverStyle).addTo(map);
+  const fallbackLayers = L.layerGroup().addTo(map);
   let data;
   let worker;
   let viewId = 0;
@@ -52,12 +53,18 @@ function loadBasemap(map, visibleAirports, routePoints) {
     if (!data) return;
     const visible = new Set();
     const bounds = map.getBounds();
+    const south = bounds.getSouth();
+    const north = bounds.getNorth();
+    const west = bounds.getWest();
+    const east = bounds.getEast();
     const zoom = map.getZoom();
     const size = map.getSize();
-    const occupied = visibleAirports().filter(a => bounds.contains([a.lat, a.lon])).map(airport => {
+    const occupied = [];
+    for (const airport of visibleAirports()) {
+      if (airport.lat < south || airport.lat > north || airport.lon < west || airport.lon > east) continue;
       const { x, y } = map.latLngToContainerPoint([airport.lat, airport.lon]);
-      return [x - 49, y - 16, x + 49, y + 16];
-    });
+      occupied.push([x - 49, y - 16, x + 49, y + 16]);
+    }
     // Keep place names clear of the flight paths and map controls.
     for (const point of routePoints) {
       const { x, y } = map.latLngToContainerPoint(point);
@@ -65,7 +72,7 @@ function loadBasemap(map, visibleAirports, routePoints) {
     }
     occupied.push([0, 0, 205, 51], [size.x - 55, 0, size.x, 55], [size.x - 55, size.y - 110, size.x, size.y]);
     function add(label, lat, lng, type) {
-      if (!bounds.contains([lat, lng])) return;
+      if (lat < south || lat > north || lng < west || lng > east) return;
       const { x, y } = map.latLngToContainerPoint([lat, lng]);
       const halfWidth = label.length * (type === 'country' ? 3.8 : 3.15) + 5;
       if (x < halfWidth || x > size.x - halfWidth || y < 18 || y > size.y - 20) return;
@@ -127,15 +134,18 @@ function loadBasemap(map, visibleAirports, routePoints) {
     // Older or restricted browsers can still use the local vector map.
     worker?.terminate();
     worker = null;
-    const controller = new AbortController();
+    const abortController = window.AbortController ? new window.AbortController() : null;
     clearTimeout(loadingTimeout);
-    loadingTimeout = setTimeout(() => controller.abort(), 12000);
+    loadingTimeout = abortController ? setTimeout(() => abortController.abort(), 12000) : null;
     try {
-      const response = await fetch('/static/world.json', { signal: controller.signal });
+      const response = await fetch('/static/world.json', abortController ? { signal: abortController.signal } : undefined);
       if (!response.ok) throw new Error();
       const world = await response.json();
-      L.geoJSON(world.land, landStyle).addTo(map);
-      L.geoJSON(world.rivers, riverStyle).addTo(map);
+      land.setLatLngs([]);
+      rivers.setLatLngs([]);
+      fallbackLayers.clearLayers();
+      L.geoJSON(world.land, landStyle).addTo(fallbackLayers);
+      L.geoJSON(world.rivers, riverStyle).addTo(fallbackLayers);
       data = world;
       scheduleLabels();
       finish(true);
@@ -145,6 +155,10 @@ function loadBasemap(map, visibleAirports, routePoints) {
   }
 
   function reload() {
+    clearTimeout(loadingTimeout);
+    worker?.terminate();
+    worker = null;
+    fallbackLayers.clearLayers();
     mapElement.setAttribute('aria-busy', 'true');
     retry.hidden = true;
     requested = null;
@@ -170,7 +184,7 @@ function loadBasemap(map, visibleAirports, routePoints) {
     }
   }
 
-  map.attributionControl.addAttribution('<a href="https://www.naturalearthdata.com/">Natural Earth</a>');
+  map.attributionControl.addAttribution('<a href="https://www.naturalearthdata.com/" target="_blank" rel="noopener noreferrer">Natural Earth</a>');
   map.on('moveend routerender', scheduleLabels);
   map.on('moveend', updateGeography);
   reload();
@@ -181,8 +195,8 @@ function createAirportMap({ airports, getCodes, setCodes }) {
   const el = id => document.getElementById(id);
   const styles = getComputedStyle(el('map'));
   const colors = {
-    origins: styles.getPropertyValue('--origin').trim(),
-    destinations: styles.getPropertyValue('--destination').trim(),
+    origins: styles.getPropertyValue('--origin').trim() || '#1755e8',
+    destinations: styles.getPropertyValue('--destination').trim() || '#0076b4',
   };
   const sides = Object.keys(colors);
   const browseHint = window.matchMedia('(pointer: coarse)').matches
@@ -198,7 +212,14 @@ function createAirportMap({ airports, getCodes, setCodes }) {
   map.attributionControl.setPrefix(false);
   // The trip options and estimates can resize the map without a window resize.
   if (window.ResizeObserver) {
-    new ResizeObserver(() => map.invalidateSize({ animate: false })).observe(el('map'));
+    let resizeFrame = 0;
+    new ResizeObserver(() => {
+      if (resizeFrame) return;
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = 0;
+        map.invalidateSize({ animate: false });
+      });
+    }).observe(el('map'));
   }
   L.control.zoom({ position: 'bottomright', zoomInTitle: 'Ingrandisci', zoomOutTitle: 'Riduci' }).addTo(map);
 
@@ -329,7 +350,9 @@ function createAirportMap({ airports, getCodes, setCodes }) {
 
     L.circle(area.center, { ...style, radius: area.radius * 1000 }).addTo(layers).bringToBack();
     const marker = L.marker(area.center, {
-      draggable: true, title: 'Trascina per spostare il cerchio',
+      draggable: true,
+      title: 'Trascina per spostare il cerchio',
+      alt: 'Centro del cerchio, trascina per spostare',
       icon: L.divIcon({ className: 'area-handle ' + id, iconSize: [20, 20] }),
     }).addTo(layers);
     marker.on('dragend', () => {
@@ -395,6 +418,7 @@ function createAirportMap({ airports, getCodes, setCodes }) {
     }
     el('radiusControl').hidden = !circle;
     el('radius').value = radiusBySide[id];
+    el('radius').setAttribute('aria-valuetext', radiusBySide[id] + ' km');
     el('radiusText').textContent = radiusBySide[id] + ' km';
     el('polygonActions').hidden = mode !== 'polygon' || !vertices.length;
     el('undoVertex').disabled = !vertices.length;
@@ -451,8 +475,15 @@ function createAirportMap({ airports, getCodes, setCodes }) {
     if (event.key === 'Enter') {
       event.preventDefault();
       addPoint(map.getCenter());
+    } else if (event.key === 'Backspace' && mode === 'polygon' && vertices.length) {
+      event.preventDefault();
+      vertices.pop();
+      renderDraft();
+      renderTools();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      setMode('browse');
     }
-    if (event.key === 'Escape') setMode('browse');
   });
 
   el('browseTool').onclick = () => setMode('browse');
@@ -464,7 +495,9 @@ function createAirportMap({ airports, getCodes, setCodes }) {
   };
   let radiusFrame;
   el('radius').oninput = () => {
-    el('radiusText').textContent = el('radius').value + ' km';
+    const label = el('radius').value + ' km';
+    el('radiusText').textContent = label;
+    el('radius').setAttribute('aria-valuetext', label);
     if (!radiusFrame) radiusFrame = requestAnimationFrame(applyRadius);
   };
   el('radius').onchange = () => {

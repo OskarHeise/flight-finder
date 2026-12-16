@@ -6,7 +6,9 @@ let sentLabels = false;
 
 function indexShape(paths) {
   let west = Infinity, north = -Infinity, east = -Infinity, south = Infinity;
-  for (const [x, y] of paths[0]) {
+  const ring = paths?.[0];
+  if (!ring?.length) return { paths: [], west, north, east, south };
+  for (const [x, y] of ring) {
     if (x < west) west = x;
     if (x > east) east = x;
     if (y < south) south = y;
@@ -63,6 +65,7 @@ self.onmessage = async ({ data: view }) => {
     });
     sentLabels = true;
   } catch {
+    dataset = null;
     self.postMessage({ failed: true });
   }
 };

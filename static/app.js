@@ -43,7 +43,13 @@ const esc = s =>
     c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])
   );
 
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const iso = d => d.toLocaleDateString('sv-SE');
+function isValidIsoDate(value) {
+  if (typeof value !== 'string' || !ISO_DATE.test(value)) return false;
+  const parsed = new Date(value + 'T12:00:00Z');
+  return !Number.isNaN(+parsed) && parsed.toISOString().slice(0, 10) === value;
+}
 function date(value, withYear = false) {
   const day = value && new Date(value + 'T12:00:00Z');
   return day && !Number.isNaN(+day) ? (withYear ? calendarYear : calendarDay).format(day) : '';
@@ -234,8 +240,8 @@ function validateTrip(p) {
     return invalidField('destinations', 'Scegli aeroporti di partenza e destinazione diversi.');
   }
   const currentDay = iso(new Date());
-  if (!p.start || p.start < currentDay) return invalidField('start', 'Scegli una data di partenza da oggi in poi.');
-  if (!p.end || p.end < p.start) return invalidField('end', 'Scegli una data finale uguale o successiva alla partenza e a oggi.');
+  if (!isValidIsoDate(p.start) || p.start < currentDay) return invalidField('start', 'Scegli una data di partenza da oggi in poi.');
+  if (!isValidIsoDate(p.end) || p.end < p.start) return invalidField('end', 'Scegli una data finale uguale o successiva alla partenza e a oggi.');
   if (Date.parse(p.end) - Date.parse(p.start) >= 366 * 86400000) {
     return invalidField('end', 'Riduci la finestra a un massimo di 366 giorni.');
   }
@@ -245,9 +251,9 @@ function validateTrip(p) {
     }
     if (p.min > p.max) return invalidField('max', 'Il massimo di notti deve essere almeno pari al minimo.');
   }
-  if (p.max_price != null && (!/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(p.max_price)
-      || !Number.isFinite(Number(p.max_price)) || Number(p.max_price) <= 0)) {
-    return invalidField('budget', 'Inserisci un budget in euro maggiore di zero con al massimo due decimali.');
+  if (p.max_price != null && (!/^(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$/.test(p.max_price)
+      || !Number.isFinite(Number(p.max_price)) || Number(p.max_price) <= 0 || Number(p.max_price) > 1000000)) {
+    return invalidField('budget', 'Inserisci un budget in euro maggiore di zero (massimo 1.000.000 €) con al massimo due decimali.');
   }
   return true;
 }
@@ -269,7 +275,9 @@ $('swap').onclick = () => {
 };
 
 function syncPresets() {
-  $('end').min = $('start').value >= $('start').min ? $('start').value : $('start').min;
+  const currentDay = iso(new Date());
+  $('start').min = currentDay;
+  $('end').min = $('start').value >= currentDay ? $('start').value : currentDay;
   const days = (Date.parse($('end').value) - Date.parse($('start').value)) / 86400000 + 1;
   dateWindow = 0;
   for (const button of document.querySelectorAll('[data-days]')) {
@@ -285,8 +293,12 @@ $('start').onchange = () => {
   if (start && dateWindow) $('end').value = addDays(start, dateWindow - 1);
   else if (start && $('end').value < start) $('end').value = start;
   syncPresets();
+  criteriaChanged();
 };
-$('end').onchange = syncPresets;
+$('end').onchange = () => {
+  syncPresets();
+  criteriaChanged();
+};
 
 for (const id of ['start', 'end', 'min', 'max', 'budget']) $(id).oninput = criteriaChanged;
 
@@ -352,7 +364,9 @@ async function estimate(payload, quiet = false) {
 function refreshEstimateAfterChange() {
   const usedEstimate = $('estimateText').textContent !== ESTIMATE_IDLE;
   criteriaChanged();
-  if (usedEstimate && validateTrip(params())) return estimate(params());
+  if (!usedEstimate) return;
+  const p = params();
+  if (validateTrip(p)) return estimate(p);
 }
 
 $('estimate').onclick = () => {
@@ -385,6 +399,12 @@ function offerKey(offer) {
   ])]);
 }
 
+function formatMinutes(minutes) {
+  if (!(minutes > 0)) return '';
+  return [minutes >= 60 ? Math.floor(minutes / 60) + ' h' : '', minutes % 60 ? minutes % 60 + ' min' : '']
+    .filter(Boolean).join(' ');
+}
+
 function renderLeg(leg, label) {
   const first = leg.segments?.[0];
   const last = leg.segments?.at(-1);
@@ -393,45 +413,54 @@ function renderLeg(leg, label) {
   const arrivalDay = segmentDay(last?.arrival?.date);
   const arrivalDate = arrivalDay && arrivalDay !== leg.date ? ' · ' + date(arrivalDay) : '';
   const stops = leg.stops ?? (leg.segments?.length ? leg.segments.length - 1 : null);
-  const description = stops === 0 ? 'Diretto' : stops === 1 ? '1 scalo' : stops == null ? '' : stops + ' scali';
+  const description = stops === 0 ? '<span class="leg-direct">Diretto</span>'
+    : stops === 1 ? '1 scalo' : stops == null ? '' : esc(stops + ' scali');
   const minutes = leg.duration_minutes ?? (leg.segments?.length === 1 ? first.duration : 0);
-  const travelTime = minutes > 0
-    ? [minutes >= 60 ? Math.floor(minutes / 60) + ' h' : '', minutes % 60 ? minutes % 60 + ' min' : ''].filter(Boolean).join(' ')
-    : '';
+  const travelTime = formatMinutes(minutes);
+  const summaryParts = [label ? esc(label) : '', description, travelTime ? esc(travelTime) : ''].filter(Boolean);
   return `<div class="offer-leg">
     <div class="leg-point"><strong>${esc(departure || leg.origin)}</strong><small>${departure ? esc(leg.origin) : ''}</small></div>
-    <div class="leg-mid">${esc([label, description, travelTime].filter(Boolean).join(' · '))}${icon('arrow')}</div>
+    <div class="leg-mid">${summaryParts.join(' · ')}${icon('arrow')}</div>
     <div class="leg-point"><strong>${esc(arrival || leg.destination)}</strong><small>${arrival ? esc(leg.destination + arrivalDate) : ''}</small></div>
   </div>`;
 }
 
+function segmentPlace(airport) {
+  if (!airport) return '';
+  if (airport.name && airport.code && airport.name !== airport.code) return `${airport.name} (${airport.code})`;
+  return airport.name || airport.code || '';
+}
+
 function renderSegment(segment) {
-  const from = segment.from_airport;
-  const to = segment.to_airport;
+  const from = segmentPlace(segment.from_airport);
+  const to = segmentPlace(segment.to_airport);
   const depart = segment.departure;
   const arrive = segment.arrival;
-  return `<li>${esc([from?.name || from?.code, clockTime(depart?.time), date(segmentDay(depart?.date))].filter(Boolean).join(' '))}
-    → ${esc([to?.name || to?.code, clockTime(arrive?.time), date(segmentDay(arrive?.date))].filter(Boolean).join(' '))}</li>`;
+  const dur = formatMinutes(segment.duration);
+  return `<li>${esc([from, clockTime(depart?.time), date(segmentDay(depart?.date))].filter(Boolean).join(' '))}
+    → ${esc([to, clockTime(arrive?.time), date(segmentDay(arrive?.date))].filter(Boolean).join(' '))}${dur ? ` <span class="seg-dur">(${esc(dur)})</span>` : ''}</li>`;
 }
 
 function card(offer, cheapest = false) {
   const split = offer.kind === 'split';
   const rt = offer.kind === 'roundtrip';
-  const label = split ? 'Due biglietti separati' : rt ? 'A/R · ritorno da scegliere' : 'Sola andata';
+  const label = split ? 'Due biglietti separati' : rt ? 'A/R · ritorno da scegliere' : 'Solo andata';
   const parts = partsOf(offer);
   const directions = ['Andata', 'Ritorno'];
+  const directionFor = i => directions[i] || `Tratta ${i + 1}`;
   const links = parts.map((part, i) => {
     if (!/^https:\/\/www\.google\.com\/travel\/flights(?:[/?#]|$)/i.test(part.url)) return '';
-    const text = split ? 'Apri ' + directions[i].toLowerCase() : 'Apri Google Flights';
+    const text = split ? 'Apri ' + directionFor(i).toLowerCase() : 'Apri Google Flights';
     return `<a href="${esc(part.url)}" data-leg="${i}" target="_blank" rel="noopener noreferrer">${text} ${icon('external')}</a>`;
   }).join('');
   const recordedAt = new Date(offer.found_at);
   const help = rt ? 'Il prezzo include il ritorno, da scegliere su Google Flights.' : split
     ? 'Servono due acquisti. Verifica entrambi i voli prima di comprare.' : '';
-  const transfer = split && (parts[0].destination !== parts[1].origin || parts[0].origin !== parts[1].destination);
+  const hasTwoParts = split && parts.length >= 2;
+  const transfer = hasTwoParts && (parts[0].destination !== parts[1].origin || parts[0].origin !== parts[1].destination);
   const legs = parts.map((part, i) => {
     const heading = split
-      ? `<strong>${directions[i]} · ${money(part.price)} · ${esc(part.airlines?.join(', '))}</strong>`
+      ? `<strong>${esc(directionFor(i))} · ${money(part.price)} · ${esc(part.airlines?.join(', '))}</strong>`
       : '';
     return `<div>${heading}${part.segments?.length ? `<ul>${part.segments.map(renderSegment).join('')}</ul>` : '<p>Orari non disponibili.</p>'}</div>`;
   }).join('');
@@ -443,17 +472,17 @@ function card(offer, cheapest = false) {
   return `<article class="offer${split ? ' offer-split' : ''}${cheapest ? ' cheapest' : ''}" data-offer-key="${esc(offerKey(offer))}">
     <div class="offer-main">
       <div>
-        <div class="offer-context">${cheapest ? '<span class="best-badge">Prezzo più basso</span>' : ''}<span class="badge">${label}</span></div>
+        <div class="offer-context">${cheapest ? `<span class="best-badge">${icon('check')}Prezzo più basso</span>` : ''}<span class="badge">${label}</span></div>
         <p class="offer-dates">${esc(dateRange(offer.date, offer.return_date))}</p>
         <p class="offer-airlines">${esc((offer.airlines ?? []).join(', ') || 'Compagnia da verificare')}</p>
         ${transfer ? '<small class="transfer">Aeroporti diversi · trasferimenti a tuo carico</small>' : ''}
       </div>
-      <div class="offer-legs">${parts.map((part, i) => renderLeg(part, split ? directions[i] : '')).join('')}</div>
+      <div class="offer-legs">${parts.map((part, i) => renderLeg(part, split ? directionFor(i) : '')).join('')}</div>
       ${details}
     </div>
     <div class="offer-buy">
       <div class="price">${rt ? '<span class="from">da</span> ' : ''}${money(offer.price)}<small>Totale per 1 adulto</small>
-        ${split ? `<small class="breakdown">${money(parts[0].price)} + ${money(parts[1].price)}</small>` : ''}
+        ${hasTwoParts ? `<small class="breakdown">${money(parts[0].price)} + ${money(parts[1].price)}</small>` : ''}
         ${!offer.found_at || Number.isNaN(+recordedAt) ? '' : `<small>Rilevato il ${esc(localTime.format(recordedAt))}</small>`}
       </div>
       ${links ? `<div class="links">${links}</div>` : ''}
@@ -464,8 +493,8 @@ function card(offer, cheapest = false) {
 function emptyResults(title, description, edit = false) {
   return `<div class="empty">
     <span class="empty-icon">${icon('plane')}</span>
-    <h3>${title}</h3>
-    <p>${description}</p>
+    <h3>${esc(title)}</h3>
+    <p>${esc(description)}</p>
     ${edit ? '<a href="#ricerca" class="text-btn">Modifica ricerca</a>' : ''}
   </div>`;
 }
@@ -490,6 +519,7 @@ let nextRetry = 0;
 let lastBest;
 let reuseCheckedFor = null;
 let reuseCount = 0;
+let pendingPageFocus = null;
 const pendingActions = new Set();
 
 function stopPoll() {
@@ -566,6 +596,14 @@ function priceComparison(j) {
   return (delta > 0 ? '+' : '−') + money(Math.abs(delta)) + ' rispetto a prima';
 }
 
+function priceTrend(j) {
+  if (j.status !== 'complete' || !j.parameters?.previous_search_id) return '';
+  if (j.previous_best_price == null) return j.best_price == null ? '' : 'down';
+  if (j.best_price == null) return 'up';
+  const delta = Math.round((j.best_price - j.previous_best_price) * 100) / 100;
+  return !delta ? 'same' : delta > 0 ? 'up' : 'down';
+}
+
 function updateResults(j, viewKey, viewDirect) {
   // Progress-only revisions leave expanded cards, links and focus untouched.
   const renderKey = JSON.stringify([viewKey, j.offers_revision ?? j.results,
@@ -609,13 +647,17 @@ function updateResults(j, viewKey, viewDirect) {
     const node = template.content?.firstElementChild;
     if (!node) return null;
     node.markup = html;
-    if (old?.querySelector('details').open) node.querySelector('details').open = true;
+    if (old?.querySelector('details')?.open) {
+      const details = node.querySelector('details');
+      if (details) details.open = true;
+    }
     if (!old) node.style.setProperty('--delay', (cards.size ? 0 : i * 32) + 'ms');
     else node.classList.add('retained');
     return node;
   });
   if (nodes.some(node => !node)) {
-    list.innerHTML = j.results.map((offer, i) => card(offer, i === 0 && j.total_results > 1)).join('');
+    const isFirstPage = (j.page ?? 1) === 1;
+    list.innerHTML = j.results.map((offer, i) => card(offer, i === 0 && isFirstPage && j.total_results > 1)).join('');
     return;
   }
   for (const child of [...list.children]) {
@@ -625,8 +667,9 @@ function updateResults(j, viewKey, viewDirect) {
     if (node !== list.children[i]) list.insertBefore(node, list.children[i] || null);
   });
   if (focusedKey && document.activeElement !== active) {
-    const control = active.matches('summary') ? 'summary' : `a[data-leg="${active.dataset.leg}"]`;
-    const target = nodes.find(node => node.dataset.offerKey === focusedKey)?.querySelector(control);
+    const control = active.matches?.('summary') ? 'summary'
+      : active.dataset?.leg != null ? `a[data-leg="${active.dataset.leg}"]` : null;
+    const target = control && nodes.find(node => node.dataset.offerKey === focusedKey)?.querySelector(control);
     (target || $('results-title')).focus({ preventScroll: true });
   }
 }
@@ -689,6 +732,9 @@ function applyJobView(j, viewId, viewPage, viewDirect, expandBudget = false) {
   lastBest = j.best_price;
   setText('bestPrice', j.best_price == null ? '—' : money(j.best_price));
   setText('priceChange', priceComparison(j));
+  const trend = priceTrend(j);
+  if (trend) $('priceChange').dataset.trend = trend;
+  else delete $('priceChange').dataset.trend;
   setText('offerCount', number.format(j.total_results));
   const p = j.parameters;
   savedParameters = p;
@@ -766,6 +812,7 @@ function applyJobView(j, viewId, viewPage, viewDirect, expandBudget = false) {
   setText('coverage', [coverage, unpriced].filter(Boolean).join(' '));
   $('progress').max = j.total_tasks || 1;
   $('progress').value = j.done;
+  $('progress').setAttribute('aria-valuetext', `${percent}% · ${number.format(j.done)} di ${number.format(j.total_tasks)} richieste`);
   if (j.total_tasks - j.done <= inFlight) reuseCount = 0;
   checkReusable(j);
   syncActions(j.status);
@@ -777,6 +824,14 @@ function applyJobView(j, viewId, viewPage, viewDirect, expandBudget = false) {
   $('next').disabled = viewPage * pageSize >= j.total_results;
   setText('pageText', j.total_results ? 'Pagina ' + viewPage + ' di ' + Math.ceil(j.total_results / pageSize) : '');
   $('pagination').hidden = j.total_results <= pageSize;
+  if (pendingPageFocus) {
+    const clicked = $(pendingPageFocus);
+    const sibling = $(pendingPageFocus === 'next' ? 'prev' : 'next');
+    pendingPageFocus = null;
+    if (clicked.disabled) {
+      (!sibling.disabled && !$('pagination').hidden ? sibling : $('results-title')).focus({ preventScroll: true });
+    }
+  }
 
   if (statusChanged) {
     history();
@@ -873,9 +928,13 @@ async function startSearch(frozen, refreshFrom = null) {
   const previous = job;
   try {
     $('search').disabled = true;
-    $('search').setAttribute('aria-busy', 'true');
+    if (refreshFrom) {
+      $('refreshPrices').setAttribute('aria-busy', 'true');
+    } else {
+      $('search').setAttribute('aria-busy', 'true');
+      $('searchLabel').textContent = 'Preparazione ricerca…';
+    }
     syncActions(lastStatus);
-    $('searchLabel').textContent = 'Preparazione ricerca…';
     if (!refreshFrom && estimatedTrip !== JSON.stringify(frozen)) estimate(frozen, true);
     const requestId = window.crypto?.randomUUID?.() || (window.crypto?.getRandomValues &&
       [...window.crypto.getRandomValues(new Uint8Array(16))].map(n => n.toString(16).padStart(2, '0')).join(''));
@@ -884,7 +943,7 @@ async function startSearch(frozen, refreshFrom = null) {
       j = await api('searches', frozen, { requestId });
     } catch (e) {
       if (!requestId || (e.status && ![502, 503, 504].includes(e.status))) throw e;
-      $('searchLabel').textContent = 'Nuovo tentativo…';
+      if (!refreshFrom) $('searchLabel').textContent = 'Nuovo tentativo…';
       j = await api('searches', frozen, { requestId });
     }
     if (!j?.id) throw new Error('Impossibile aprire la ricerca.');
@@ -906,6 +965,7 @@ async function startSearch(frozen, refreshFrom = null) {
   } finally {
     $('search').disabled = false;
     $('search').removeAttribute('aria-busy');
+    $('refreshPrices').removeAttribute('aria-busy');
     syncActions(lastStatus);
     $('searchLabel').textContent = 'Trova voli';
   }
@@ -962,6 +1022,7 @@ for (const action of ['cancel', 'resume', 'use-cache']) {
 
 $('prev').onclick = () => {
   if (page > 1) {
+    pendingPageFocus = 'prev';
     page--;
     poll();
     $('resultsToolbar').scrollIntoView({ block: 'start' });
@@ -969,12 +1030,14 @@ $('prev').onclick = () => {
 };
 
 $('next').onclick = () => {
+  pendingPageFocus = 'next';
   page++;
   poll();
   $('resultsToolbar').scrollIntoView({ block: 'start' });
 };
 
 $('expandBudget').onchange = $('direct').onchange = () => {
+  pendingPageFocus = null;
   page = 1;
   poll();
 };
@@ -988,10 +1051,13 @@ setInterval(() => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) stopPoll();
-  else if (job) poll();
+  else if (job && (lastStatus == null || lastStatus === 'running' || lastInFlight > 0 || lastSourceWait > 0 || pollFailed)) {
+    poll();
+  }
 });
 
 window.addEventListener?.('online', () => {
+  nextRetry = 0;
   if (job && !document.hidden) poll();
   history();
   if (!airportByCode.size) loadCatalog();
@@ -1061,13 +1127,14 @@ async function history() {
     historyKey = key;
     $('history').replaceChildren(
       ...rows.map(j => {
-        const p = j.parameters;
+        const p = j.parameters || {};
         const b = document.createElement('button');
         b.type = 'button';
         b.className = 'history-row';
+        b.dataset.status = j.status || '';
         if (j.id === job) b.setAttribute('aria-current', 'true');
         const budget = p.max_price == null ? '' : 'Fino a ' + money(p.max_price);
-        const started = j.started_at ? 'Avviata il ' + localTime.format(j.started_at * 1000) : '';
+        const started = Number.isFinite(j.started_at) ? 'Avviata il ' + localTime.format(j.started_at * 1000) : '';
         const info = [dateRange(p.start, p.end), states[j.status] || j.status, budget, started].filter(Boolean).join(' · ');
         b.innerHTML = `<strong>${esc(routeSummary(p))}</strong><small>${esc(info)}</small>`;
         b.onclick = () => {
@@ -1085,6 +1152,12 @@ async function history() {
     if (seq === historySeq) setText('historyMessage', 'Cronologia temporaneamente non disponibile.');
   }
 }
+
+$('historyPanel').addEventListener?.('toggle', event => {
+  const open = event.newState === 'open';
+  $('historyToggle').setAttribute('aria-expanded', open);
+  if (open) history();
+});
 
 const searchable = value => String(value ?? '').normalize('NFD')
   .replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -1152,6 +1225,14 @@ const countryAliases = {
 const countryNames = new Map();
 const yieldToPage = () => window.scheduler?.yield?.() || new Promise(resolve => setTimeout(resolve, 0));
 
+const regionName = (display, code) => {
+  try {
+    return display.of(code) || code;
+  } catch {
+    return code;
+  }
+};
+
 async function indexAirports(rows) {
   // Build in small chunks so that typing, submitting and rendering a saved
   // search stay responsive even on phones with a slow main thread.
@@ -1178,7 +1259,7 @@ async function indexAirports(rows) {
     }
     if (kind === 'Paese' || codes.length > 1) placeIndex.push(place);
     if (kind === 'Città') {
-      for (const code of codes) namesByCode.get(code).push(...names);
+      for (const code of codes) namesByCode.get(code)?.push(...names);
     }
   }
 
@@ -1203,8 +1284,9 @@ async function indexAirports(rows) {
   }
   for (const [country, codes] of countries) {
     if (Date.now() - sliceStart >= 7) await pauseIndexing();
-    countryNames.set(country, italian.of(country));
-    addPlace('Paese', countryNames.get(country), codes, [english.of(country), ...(countryAliases[country] || [])]);
+    const localized = regionName(italian, country);
+    countryNames.set(country, localized);
+    addPlace('Paese', localized, codes, [regionName(english, country), ...(countryAliases[country] || [])]);
   }
   for (const [label, members, ...aliases] of metroAreas) {
     const codes = members.split(' ').filter(code => airportByCode.has(code));
@@ -1224,9 +1306,9 @@ async function indexAirports(rows) {
   }
   for (const airport of rows) {
     if (Date.now() - sliceStart >= 7) await pauseIndexing();
-    const names = [...namesByCode.get(airport.iata), searchable(airport.city)];
+    const names = [...namesByCode.get(airport.iata), searchable(airport.city)].filter(Boolean);
     const name = searchable(airport.name);
-    const terms = [...new Set([...names, name].join(' ').split(' '))];
+    const terms = [...new Set([...names, name].join(' ').split(' ').filter(Boolean))];
     airportIndex.push({ airport, code: airport.iata.toLowerCase(), names, name, terms });
   }
 }
@@ -1264,10 +1346,12 @@ function airportMatches(query, excluded) {
     const rank = place.names.includes(key) ? 0 : 2;
     if (buckets[rank].length < 7) buckets[rank].push(place);
   }
+  if (buckets[0].length >= 7) return buckets[0].slice(0, 7);
   for (const { airport, code, names, name, terms } of airportIndex) {
     if (excluded.has(airport.iata)) continue;
     let rank;
     if (code === key || names.includes(key)) rank = 1;
+    else if (buckets[0].length + buckets[1].length >= 7) continue;
     else if (code.startsWith(key)) rank = 3;
     else if (names.some(value => value.startsWith(key))) rank = 4;
     else if (name.startsWith(key)) rank = 5;
@@ -1313,8 +1397,16 @@ function bindAirportField(id) {
     const { start, end } = token();
     const prefix = input.value.slice(0, start);
     const suffix = input.value.slice(end);
-    input.value = [...new Set((prefix + match.label + suffix).split(',')
-      .map(value => value.trim()).filter(Boolean))].join(', ');
+    const seen = new Set();
+    const values = [];
+    for (const raw of (prefix + match.label + suffix).split(',')) {
+      const value = raw.trim();
+      const norm = searchable(value);
+      if (!value || seen.has(norm)) continue;
+      seen.add(norm);
+      values.push(value);
+    }
+    input.value = values.join(', ');
     close();
     criteriaChanged();
     updateRoutePreview(id);
@@ -1362,7 +1454,7 @@ function bindAirportField(id) {
   input.onchange = () => airportMap?.revealRoutes();
   input.onfocus = () => {
     // Selecting existing codes on focus makes typing a replacement immediate.
-    input.select();
+    input.select?.();
   };
   input.onblur = close;
   input.onkeydown = e => {
@@ -1376,7 +1468,10 @@ function bindAirportField(id) {
     } else if (e.key === 'Enter' && matches.length) {
       e.preventDefault();
       choose(matches[Math.max(0, active)]);
-    } else if (e.key === 'Escape' || e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+    } else if (e.key === 'Escape') {
+      if (matches.length) e.preventDefault();
+      close();
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
       close();
     }
   };
