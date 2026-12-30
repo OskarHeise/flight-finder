@@ -1,0 +1,6 @@
+<resources>
+    <style name="FlightFinderTheme" parent="FlightFinderThemeBase">
+        <item name="android:navigationBarColor">#F5F9FC</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

@@ -647,6 +647,7 @@ function updateResults(j, viewKey, viewDirect) {
     const node = template.content?.firstElementChild;
     if (!node) return null;
     node.markup = html;
+    window.attachOfferBookmark?.(node, offer);
     if (old?.querySelector('details')?.open) {
       const details = node.querySelector('details');
       if (details) details.open = true;

@@ -33,8 +33,11 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from fast_flights import FlightQuery, create_query
-from primp import BodyError, Client, RequestError
+if os.environ.get('FLIGHT_FINDER_EMBEDDED') == '1':
+    from mobile_source import BodyError, Client, FlightQuery, RequestError, create_query
+else:
+    from fast_flights import FlightQuery, create_query
+    from primp import BodyError, Client, RequestError
 
 from fare_index import KIND_RANK, CompactOffer, ResultIndex, build_index
 from flight_source import (
@@ -4839,7 +4842,8 @@ def index():
     return FileResponse(ROOT / 'index.html', headers={'Cache-Control': 'no-cache'})
 
 
-app.mount('/static', StaticFiles(directory=ROOT / 'static'), name='static')
+if os.environ.get('FLIGHT_FINDER_EMBEDDED') != '1':
+    app.mount('/static', StaticFiles(directory=ROOT / 'static'), name='static')
 
 if __name__ == '__main__':
     import uvicorn

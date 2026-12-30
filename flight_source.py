@@ -11,10 +11,15 @@ from dataclasses import dataclass
 import datetime as dt
 import json
 import logging
+import os
 import re
 from urllib.parse import urlencode
 
-from fast_flights import FlightQuery, create_query
+if os.environ.get('FLIGHT_FINDER_EMBEDDED') == '1':
+    from mobile_source import FlightQuery, FlightsHTMLParser as LexborHTMLParser, create_query
+else:
+    from fast_flights import FlightQuery, create_query
+    from selectolax.lexbor import LexborHTMLParser
 from fast_flights.model import (
     Airport,
     CarbonEmission,
@@ -30,7 +35,6 @@ from fast_flights.pb.flights_pb2 import (
     Seat as PbSeat,
     Trip as PbTrip,
 )
-from selectolax.lexbor import LexborHTMLParser
 
 logger = logging.getLogger(__name__)
 

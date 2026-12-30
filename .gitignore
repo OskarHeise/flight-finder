@@ -6,3 +6,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+/android/.gradle/
+/android/**/build/
+/android/local.properties
+/dist/Flight-Finder-Android.apk

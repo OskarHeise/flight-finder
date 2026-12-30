@@ -1,0 +1,133 @@
+/* Loaded only by the Android shell, after style.css. */
+body {
+  --control: #eff5fc;
+  --border: #d7e3f0;
+  background: radial-gradient(ellipse 85% 255px at 90% 0%, #d7f1ff, transparent),
+    linear-gradient(#fafdff, #edf5ff 420px, #f5f9fe 900px);
+  -webkit-tap-highlight-color: #1755e81c;
+}
+
+.site-header { background: transparent; border: 0; }
+.header-inner { min-height: 60px; gap: 12px; }
+.brand { min-height: 48px; font-size: 23px; gap: 7px; }
+.brand img { display: block; width: 32px; height: 32px; }
+#historyToggle {
+  min-height: 44px;
+  color: var(--accent-hover);
+  background: #ffffffd9;
+  box-shadow: 0 2px 6px #19396408;
+}
+#historyToggle .icon { color: inherit; width: 21px; height: 21px; }
+#historyToggle[aria-expanded="true"] { background: var(--accent); color: white; }
+.history-close { min-width: 44px; }
+.history-panel { overflow-y: auto; }
+.history-head {
+  position: sticky;
+  top: -16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+.history-row { overflow-wrap: anywhere; }
+.panel {
+  border-radius: 20px;
+  box-shadow: 0 2px 4px #16396705, 0 10px 24px -14px #214a7826;
+}
+
+.segmented button, .date-presets button, .check, .result-filters .check,
+.text-btn, .secondary, .status-line .secondary, .links a, #estimate,
+.advanced > summary, .offer-details summary, .diagnostics summary { min-height: 44px; }
+.offer-details summary, .diagnostics summary { padding-block: 12px; }
+.check input { width: 19px; height: 19px; accent-color: var(--accent); }
+.fields input, .budget-input, .map-tools select { min-height: 48px; }
+.fields input, .budget-input input { font-variant-numeric: tabular-nums; }
+.swap, .fit-map, .map-frame .leaflet-control-zoom a {
+  width: 44px;
+  height: 44px;
+  line-height: 44px;
+}
+.swap { color: var(--accent); box-shadow: 0 3px 8px #214a781c; }
+.airport-suggestions { max-height: min(250px, 42dvh); border-radius: 14px; }
+.airport-suggestions li { min-height: 52px; }
+.search-submit {
+  min-height: 52px;
+  border: 0;
+  box-shadow: 0 5px 12px -4px #1755e875;
+}
+.search-submit:hover:not(:disabled, :active) {
+  transform: none;
+  box-shadow: 0 5px 12px -4px #1755e875;
+}
+.search-submit:active:not(:disabled) { transform: none; }
+
+@media (max-width: 860px) {
+  #historyToggle { width: 44px; }
+  .workspace { gap: 16px; }
+  .map-frame { min-height: clamp(310px, 46svh, 460px); }
+  .offer { border-radius: 15px; }
+  .offer-context { overflow-wrap: anywhere; }
+  .price { font-variant-numeric: tabular-nums; }
+}
+
+@media (max-width: 620px) {
+  .hero { padding: 6px 4px 16px; grid-template-columns: minmax(0, 1fr) 46%; }
+  .hero h1 { font-size: clamp(28px, 9.3vw, 46px); line-height: 1; }
+  .hero p { margin-top: 10px; font-size: 13px; text-wrap: balance; }
+  .hero img { aspect-ratio: auto; }
+  .search-panel, .map-panel, .results { padding: clamp(12px, 3.65vw, 18px); }
+  .panel-head { margin-bottom: 10px; flex-wrap: wrap; }
+  .segmented button { gap: 5px; font-size: 13px; }
+  .route-field { background: #f8fbff; }
+  .route-field:focus-within { background: white; }
+  .date-presets { margin: 14px 0 10px; gap: 7px; }
+  .date-presets > div { width: 100%; gap: 6px; }
+  .date-presets button { flex: 1; border-radius: 12px; font-size: 13px; }
+  .date-presets button:first-child { flex: 1.4; }
+  .search-tools { margin: 7px 0 10px; }
+  .advanced summary { max-width: calc(100% - 112px); }
+  #estimate { color: var(--accent-hover); padding-inline: 3px; }
+  .trip-options, .airport-options { gap: 4px; }
+  .saved-prices { margin-top: 5px; }
+  .metrics { gap: 8px; }
+  .offer-legs { margin-block: 14px 2px; }
+  .offer-details { margin-top: 5px; }
+  .offer-main { padding-bottom: 5px; }
+  .offer-buy { grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr)); }
+  .offer-buy .links { width: 100%; }
+  .offer-buy .links a { white-space: normal; text-align: center; padding-inline: 6px; }
+  .price { white-space: normal; overflow-wrap: anywhere; }
+  .pagination .secondary { flex: 1; padding-inline: 6px; }
+  .history-panel {
+    inset: auto 0 0;
+    width: 100%;
+    max-height: 80dvh;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+    border: 0;
+    border-radius: 24px 24px 0 0;
+  }
+  .history-panel::backdrop { background: #0f244759; }
+}
+
+@media (max-width: 374px) {
+  .shape-tools .icon, .advanced summary .icon:first-child { display: none; }
+  .fields input[type="date"] { font-size: 14px; padding-inline: 4px; }
+  .route-field input { font-size: 18px; }
+  .date-presets button { font-size: 12px; }
+}
+
+@media (max-width: 355px) {
+  .route-fields { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .route-fields .route-field { padding-inline: 12px 48px; }
+  .route-field label .icon { display: block; }
+  .route-field .airport-suggestions { width: calc(100% + 2px); }
+  .swap { left: calc(100% - 32px); }
+  .swap .icon { transform: rotate(90deg); }
+  .offer-split .links { grid-template-columns: 1fr; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .search-submit:active:not(:disabled) { transform: scale(.985); }
+  @media (max-width: 620px) {
+    .history-panel:popover-open { animation: show-history .24s var(--ease); }
+    @keyframes show-history { from { transform: translateY(100%); } }
+  }
+}

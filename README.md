@@ -2,6 +2,25 @@
 
 Web app personale gratuita per confrontare voli con aeroporti multipli, date flessibili e un budget massimo opzionale. Supporta quotazioni A/R e combinazioni di biglietti singoli separati. Usa Python 3.12, FastAPI, fast-flights 3.1.0, Leaflet 1.9.4 e SQLite.
 
+## App Android
+
+L'APK per Android 8 o successivi, con Android System WebView aggiornato, si trova in `dist/Flight-Finder-Android.apk` dopo la compilazione. Trasferiscilo sul telefono e aprilo per installarlo. Al primo avvio, in **Collega Flight Finder** inserisci l'indirizzo del server. Per cambiarlo in seguito, vai in **Salvati → Impostazioni server**.
+
+Con PC e telefono sulla stessa rete Wi-Fi, avvia Flight Finder con `start.ps1` e usa `http://IP-DEL-PC:8010`. Puoi trovare l'indirizzo IPv4 del PC con `ipconfig`. Con Docker, abilita l'accesso dalla LAN come descritto sotto e usa la porta 8011. L'emulatore Android raggiunge il PC tramite `http://10.0.2.2:8010`. Il server è privo di autenticazione e va tenuto sulla rete privata.
+
+**Salva ricerca** conserva i criteri del modulo e **Salva volo** conserva il prezzo rilevato, l'itinerario e i link di un risultato. Entrambi sono consultabili in **Salvati**, anche con il server spento. Per trovare voli e aggiornare prezzi serve il server.
+
+Per ricompilare, usa JDK 17 e Android SDK Platform 36, con `JAVA_HOME` e `ANDROID_HOME` configurati. Dalla radice del progetto esegui:
+
+```powershell
+.\android\gradlew.bat -p android :app:assembleRelease
+if ($LASTEXITCODE -ne 0) { throw 'Compilazione Android non riuscita.' }
+New-Item -ItemType Directory -Force dist | Out-Null
+Copy-Item android\app\build\outputs\apk\release\app-release.apk dist\Flight-Finder-Android.apk
+```
+
+Il pacchetto è firmato con la chiave di sviluppo locale per l'installazione diretta.
+
 ## Avvio con Docker Desktop su Windows
 
 1. Apri Docker Desktop in modalità container Linux e attendi che il motore sia pronto.
