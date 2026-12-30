@@ -2043,7 +2043,10 @@ def _request_flights_result(params, should_continue, *, expected=None, on_http_a
         retry_after = _header_ci(headers, 'retry-after')
         parsed_ra = _parse_retry_after(retry_after)
 
-        if res.status_code in (429, 403) or final_url.path.startswith('/sorry/') or 'unusual traffic' in html.lower():
+        verification_page = (final_url.hostname == 'www.google.com'
+                             and final_url.path.rstrip('/') == '/sgsync')
+        if (res.status_code in (429, 403) or final_url.path.startswith('/sorry/')
+                or verification_page or 'unusual traffic' in html.lower()):
             _reset_http_client(client)
             pause = _verification_pause(retry_after)
             pause_src = 'provider_retry_after' if (parsed_ra is not None and parsed_ra >= VERIFICATION_PAUSE) else 'internal_limit'

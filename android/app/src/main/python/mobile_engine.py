@@ -36,11 +36,12 @@ def _run():
             _ready.set_exception(error)
 
 
-def start(data_dir):
+def start(data_dir, user_agent):
     directory = Path(data_dir) / "flight-engine"
     directory.mkdir(parents=True, exist_ok=True)
     os.environ["FLIGHT_FINDER_DATA_DIR"] = str(directory)
     os.environ["FLIGHT_FINDER_EMBEDDED"] = "1"
+    os.environ["FLIGHT_FINDER_WEBVIEW_UA"] = user_agent
     threading.Thread(target=_run, name="flight-engine", daemon=True).start()
 
 

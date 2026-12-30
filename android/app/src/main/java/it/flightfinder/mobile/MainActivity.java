@@ -46,7 +46,7 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         web = new WebView(this);
-        api = new FlightApi(this, this::sendResponse);
+        api = new FlightApi(this, web.getSettings().getUserAgentString(), this::sendResponse);
 
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);

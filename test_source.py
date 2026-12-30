@@ -165,6 +165,16 @@ class SourceTests(unittest.TestCase):
    with self.assertRaisesRegex(RuntimeError,'limitato'):app.query(('VCE','BCN','2026-11-14',''))
   self.assertGreater(app.source_pause_until - app.time.monotonic(), 179)
 
+ def test_verification_redirect_stops_search_after_one_request(self):
+  response=SimpleNamespace(status_code=200,url='https://www.google.com/sgsync',text='',headers={})
+  with patch.object(app,'Client') as client,patch.object(app,'REQUEST_INTERVAL',0):
+   client.return_value.get.return_value=response
+   with self.assertRaises(RuntimeError) as failure:
+    app.query(('VCE','BCN','2026-11-14',''))
+   self.assertEqual(failure.exception.diagnostic.code,'traffic_verification')
+   self.assertEqual(client.return_value.get.call_count,1)
+  self.assertGreater(app.source_pause_until,app.time.monotonic())
+
  def test_all_eight_outcome_categories_and_sanitized_diagnostics(self):
   secret_token='CjRIXy1HcmVnM3c0bm9BSUZDaVFCRy0tLS0tLS0tLXdmZ2wxOEFBQUFBR3I0UFVNS2o3MDZBEgVGUjg3ORoLCIaIAhACGgNFVVI4HXCGowI='
   # 1. verified_offers

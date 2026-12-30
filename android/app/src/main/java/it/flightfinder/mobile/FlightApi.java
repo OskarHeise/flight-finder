@@ -24,27 +24,33 @@ public final class FlightApi {
     private static PyObject engine;
 
     private final Context context;
+    private final String userAgent;
     private final Receiver receiver;
     private final ExecutorService commands = Executors.newSingleThreadExecutor();
     private final Set<String> active = ConcurrentHashMap.newKeySet();
 
-    FlightApi(Context context, Receiver receiver) {
+    FlightApi(Context context, String userAgent, Receiver receiver) {
         this.context = context.getApplicationContext();
+        this.userAgent = userAgent;
         this.receiver = receiver;
         commands.execute(() -> {
             try {
-                engine(this.context);
+                engine();
             } catch (RuntimeException error) {
                 Log.e(TAG, "Cannot start search engine", error);
             }
         });
     }
 
-    private static synchronized PyObject engine(Context context) {
+    private PyObject engine() {
+        return engine(context, userAgent);
+    }
+
+    private static synchronized PyObject engine(Context context, String userAgent) {
         if (engine == null) {
             if (!Python.isStarted()) Python.start(new AndroidPlatform(context));
             PyObject module = Python.getInstance().getModule("mobile_engine");
-            module.callAttr("start", context.getFilesDir().getAbsolutePath());
+            module.callAttr("start", context.getFilesDir().getAbsolutePath(), userAgent);
             engine = module;
         }
         return engine;
@@ -62,7 +68,7 @@ public final class FlightApi {
         commands.execute(() -> {
             if (!active.contains(id)) return;
             try {
-                engine(context).callAttr("submit", id, path, method, payload, key, this);
+                engine().callAttr("submit", id, path, method, payload, key, this);
             } catch (RuntimeException error) {
                 Log.e(TAG, "Embedded API unavailable", error);
                 deliver(id, 0, "Impossibile avviare il motore di ricerca sul dispositivo.");
@@ -81,7 +87,7 @@ public final class FlightApi {
 
     synchronized void cancel(String id) {
         if (id == null || commands.isShutdown() || !active.remove(id)) return;
-        commands.execute(() -> engine(context).callAttr("cancel", id));
+        commands.execute(() -> engine().callAttr("cancel", id));
     }
 
     synchronized void close() {

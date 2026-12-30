@@ -4,13 +4,11 @@ Web app personale gratuita per confrontare voli con aeroporti multipli, date fle
 
 ## App Android
 
-L'APK per Android 8 o successivi, con Android System WebView aggiornato, si trova in `dist/Flight-Finder-Android.apk` dopo la compilazione. Trasferiscilo sul telefono e aprilo per installarlo. Al primo avvio, in **Collega Flight Finder** inserisci l'indirizzo del server. Per cambiarlo in seguito, vai in **Salvati → Impostazioni server**.
+L'APK per Android 8 o successivi, con processore ARM64 o x86-64 e Android System WebView aggiornato, si trova in `dist/Flight-Finder-Android.apk` dopo la compilazione. Trasferiscilo sul telefono e aprilo per installarlo. Il motore di ricerca e la cronologia funzionano sul telefono. Per ottenere nuovi prezzi serve una connessione a Internet, anche tramite la rete mobile.
 
-Con PC e telefono sulla stessa rete Wi-Fi, avvia Flight Finder con `start.ps1` e usa `http://IP-DEL-PC:8010`. Puoi trovare l'indirizzo IPv4 del PC con `ipconfig`. Con Docker, abilita l'accesso dalla LAN come descritto sotto e usa la porta 8011. L'emulatore Android raggiunge il PC tramite `http://10.0.2.2:8010`. Il server è privo di autenticazione e va tenuto sulla rete privata.
+**Salva ricerca** conserva i criteri del modulo e **Salva volo** conserva il prezzo rilevato, l'itinerario e i link di un risultato. Entrambi sono consultabili in **Salvati** anche offline. Se Android chiude il processo durante una ricerca, riaprila dalla cronologia e usa **Riprendi**.
 
-**Salva ricerca** conserva i criteri del modulo e **Salva volo** conserva il prezzo rilevato, l'itinerario e i link di un risultato. Entrambi sono consultabili in **Salvati**, anche con il server spento. Per trovare voli e aggiornare prezzi serve il server.
-
-Per ricompilare, usa JDK 17 e Android SDK Platform 36, con `JAVA_HOME` e `ANDROID_HOME` configurati. Dalla radice del progetto esegui:
+Per ricompilare, usa JDK 17, Android SDK Platform 36 e Python 3.12. Configura `JAVA_HOME` e `ANDROID_HOME`. La compilazione usa il Python di `.venv` su Windows, oppure il percorso del tuo interprete Python 3.12 in `PY312`. Dalla radice del progetto esegui:
 
 ```powershell
 .\android\gradlew.bat -p android :app:assembleRelease

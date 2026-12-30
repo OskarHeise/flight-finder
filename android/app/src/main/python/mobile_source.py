@@ -1,6 +1,7 @@
 """Android transport and the subset of HTML queries used by flight_source."""
 from html.parser import HTMLParser
 from importlib.util import find_spec, module_from_spec
+import os
 import sys
 
 import httpx
@@ -19,9 +20,11 @@ from fast_flights.querying import FlightQuery, create_query
 
 class Client(httpx.Client):
     def __init__(self, *, timeout, connect_timeout, cookies, **desktop_options):
+        user_agent = os.environ.get('FLIGHT_FINDER_WEBVIEW_UA')
         super().__init__(
             http2=True, follow_redirects=True, cookies=cookies,
             timeout=httpx.Timeout(timeout, connect=connect_timeout),
+            headers={'User-Agent': user_agent} if user_agent else None,
         )
 
 
